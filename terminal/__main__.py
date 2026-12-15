@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+import errno
 import getpass
 import logging
+import socket
 import sys
 from datetime import datetime
 
@@ -68,11 +70,28 @@ async def check_kis(settings: Settings) -> int:
     return 0
 
 
+def port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # 방금 끈 서버의 남은 연결은 사용 중으로 보지 않는다
+        try:
+            probe.bind((host, port))
+        except OSError as exc:
+            return exc.errno == errno.EADDRINUSE
+    return False
+
+
 def run(settings: Settings, auth: AuthService) -> None:
     import uvicorn
 
     from .app import create_app
 
+    if port_in_use(settings.host, settings.port):
+        sys.exit(f"""
+  {settings.port}번 포트를 이미 쓰고 있습니다. 먼저 켠 Taraga가 아직 실행 중일 가능성이 큽니다.
+  그 터미널 창에서 Ctrl+C를 누르거나, 아래 명령으로 끈 뒤 다시 실행해주세요.
+
+    kill $(lsof -ti tcp:{settings.port} -sTCP:LISTEN)
+""")
     if not auth.has_users():
         if not sys.stdin.isatty():
             sys.exit("먼저 터미널에서 ./start.command를 실행해 관리자 계정을 만들어주세요.")
