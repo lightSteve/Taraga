@@ -70,182 +70,33 @@ class YahooFinanceService:
         "GE",
     ]
 
-    def _get_mock_gainers_losers(self, is_gainer: bool):
-        """Mock data for demo/fallback purposes"""
-        if is_gainer:
-            return [
-                {
-                    "ticker": "NVDA",
-                    "name": "NVIDIA Corp",
-                    "price": 875.28,
-                    "change_percent": 3.12,
-                    "volume": 45000000,
-                },
-                {
-                    "ticker": "META",
-                    "name": "Meta Platforms",
-                    "price": 485.50,
-                    "change_percent": 2.45,
-                    "volume": 12000000,
-                },
-                {
-                    "ticker": "AMZN",
-                    "name": "Amazon.com",
-                    "price": 178.22,
-                    "change_percent": 1.89,
-                    "volume": 32000000,
-                },
-                {
-                    "ticker": "MSFT",
-                    "name": "Microsoft Corp",
-                    "price": 415.10,
-                    "change_percent": 1.56,
-                    "volume": 22000000,
-                },
-                {
-                    "ticker": "GOOGL",
-                    "name": "Alphabet Inc",
-                    "price": 142.65,
-                    "change_percent": 1.23,
-                    "volume": 18000000,
-                },
-                {
-                    "ticker": "AMD",
-                    "name": "Adv. Micro Devices",
-                    "price": 180.45,
-                    "change_percent": 1.15,
-                    "volume": 40100000,
-                },
-                {
-                    "ticker": "AVGO",
-                    "name": "Broadcom Inc",
-                    "price": 1305.10,
-                    "change_percent": 1.05,
-                    "volume": 2500000,
-                },
-                {
-                    "ticker": "TSM",
-                    "name": "Taiwan Semi",
-                    "price": 145.20,
-                    "change_percent": 0.95,
-                    "volume": 15000000,
-                },
-                {
-                    "ticker": "LLY",
-                    "name": "Eli Lilly",
-                    "price": 760.30,
-                    "change_percent": 0.88,
-                    "volume": 1800000,
-                },
-                {
-                    "ticker": "JPM",
-                    "name": "JPMorgan Chase",
-                    "price": 195.40,
-                    "change_percent": 0.75,
-                    "volume": 8500000,
-                },
-            ]
-        else:
-            return [
-                {
-                    "ticker": "TSLA",
-                    "name": "Tesla Inc",
-                    "price": 175.34,
-                    "change_percent": -3.45,
-                    "volume": 89000000,
-                },
-                {
-                    "ticker": "AAPL",
-                    "name": "Apple Inc",
-                    "price": 169.12,
-                    "change_percent": -1.82,
-                    "volume": 48000000,
-                },
-                {
-                    "ticker": "NFLX",
-                    "name": "Netflix Inc",
-                    "price": 605.30,
-                    "change_percent": -1.54,
-                    "volume": 5000000,
-                },
-                {
-                    "ticker": "INTC",
-                    "name": "Intel Corp",
-                    "price": 42.15,
-                    "change_percent": -0.98,
-                    "volume": 34000000,
-                },
-                {
-                    "ticker": "BA",
-                    "name": "Boeing Co",
-                    "price": 185.20,
-                    "change_percent": -0.85,
-                    "volume": 4200000,
-                },
-                {
-                    "ticker": "NKE",
-                    "name": "Nike Inc",
-                    "price": 95.40,
-                    "change_percent": -0.78,
-                    "volume": 5600000,
-                },
-                {
-                    "ticker": "SBUX",
-                    "name": "Starbucks Corp",
-                    "price": 90.15,
-                    "change_percent": -0.65,
-                    "volume": 6700000,
-                },
-                {
-                    "ticker": "PYPL",
-                    "name": "PayPal Holdings",
-                    "price": 62.30,
-                    "change_percent": -0.55,
-                    "volume": 9800000,
-                },
-                {
-                    "ticker": "DIS",
-                    "name": "Walt Disney",
-                    "price": 110.45,
-                    "change_percent": -0.42,
-                    "volume": 7500000,
-                },
-                {
-                    "ticker": "KO",
-                    "name": "Coca-Cola Co",
-                    "price": 59.80,
-                    "change_percent": -0.35,
-                    "volume": 11000000,
-                },
-            ]
-
     def get_top_gainers(self, limit: int = 10) -> List[Dict]:
         """Get top gaining stocks from major S&P 500 components (real data)."""
         try:
             all_stocks = self._fetch_all_movers()
             if not all_stocks:
-                return self._get_mock_gainers_losers(is_gainer=True)[:limit]
+                return []
             # Sort descending (biggest gain first)
             all_stocks.sort(key=lambda x: x["change_percent"], reverse=True)
             gainers = [s for s in all_stocks if s["change_percent"] > 0]
-            return (gainers or self._get_mock_gainers_losers(is_gainer=True))[:limit]
+            return gainers[:limit]
         except Exception as e:
             logger.error(f"Error fetching top gainers: {e}")
-            return self._get_mock_gainers_losers(is_gainer=True)[:limit]
+            return []
 
     def get_top_losers(self, limit: int = 10) -> List[Dict]:
         """Get top losing stocks from major S&P 500 components (real data)."""
         try:
             all_stocks = self._fetch_all_movers()
             if not all_stocks:
-                return self._get_mock_gainers_losers(is_gainer=False)[:limit]
+                return []
             # Sort ascending (most negative first)
             all_stocks.sort(key=lambda x: x["change_percent"])
             losers = [s for s in all_stocks if s["change_percent"] < 0]
-            return (losers or self._get_mock_gainers_losers(is_gainer=False))[:limit]
+            return losers[:limit]
         except Exception as e:
             logger.error(f"Error fetching top losers: {e}")
-            return self._get_mock_gainers_losers(is_gainer=False)[:limit]
+            return []
 
     def _fetch_all_movers(self) -> List[Dict]:
         """Shared batch download for both gainers and losers."""
@@ -365,9 +216,9 @@ class YahooFinanceService:
 
             if data is None or data.empty:
                 logger.warning(
-                    "yfinance download returned empty for indices, using mock"
+                    "yfinance download returned empty for indices"
                 )
-                return self._get_mock_indices()
+                return {}
 
             results = {}
             for symbol, info in indices_map.items():
@@ -424,62 +275,13 @@ class YahooFinanceService:
                     continue
 
             if not results:
-                return self._get_mock_indices()
+                return {}
 
             return results
 
         except Exception as e:
             logger.error(f"Error fetching market indices: {e}")
-            return self._get_mock_indices()
-
-    def _get_mock_indices(self):
-        # Helper for mock data structure matches new return format
-        import random
-
-        return {
-            "S&P 500": {
-                "regularMarketPrice": 5100.0,
-                "regularMarketChangePercent": 0.5,
-                "history": [5000 + i * 10 for i in range(14)],
-                "market": "US",
-            },
-            "Dow Jones": {
-                "regularMarketPrice": 39000.0,
-                "regularMarketChangePercent": 0.2,
-                "history": [38000 + i * 50 for i in range(14)],
-                "market": "US",
-            },
-            "Nasdaq": {
-                "regularMarketPrice": 16000.0,
-                "regularMarketChangePercent": 0.8,
-                "history": [15500 + i * 40 for i in range(14)],
-                "market": "US",
-            },
-            "KOSPI": {
-                "regularMarketPrice": 2650.0,
-                "regularMarketChangePercent": -0.3,
-                "history": [2600 + i * 5 for i in range(14)],
-                "market": "KR",
-            },
-            "KOSDAQ": {
-                "regularMarketPrice": 850.0,
-                "regularMarketChangePercent": -0.5,
-                "history": [840 + i * 2 for i in range(14)],
-                "market": "KR",
-            },
-            "Bitcoin": {
-                "regularMarketPrice": 65000.0,
-                "regularMarketChangePercent": 2.5,
-                "history": [60000 + i * 500 for i in range(14)],
-                "market": "Coin",
-            },
-            "Ethereum": {
-                "regularMarketPrice": 3500.0,
-                "regularMarketChangePercent": 1.2,
-                "history": [3200 + i * 20 for i in range(14)],
-                "market": "Coin",
-            },
-        }
+            return {}
 
     def get_historical_data(self, ticker: str, days: int = 30) -> List[Dict]:
         """

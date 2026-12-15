@@ -198,7 +198,7 @@ def fetch_kr_movers_direct():
             "000270.KS": "기아", "012330.KS": "현대모비스", "066570.KS": "LG전자",
             "003670.KS": "포스코퓨처엠", "034730.KS": "SK", "015760.KS": "한국전력",
             "032830.KS": "삼성생명", "009150.KS": "삼성전기",
-            "247540.KS": "에코프로비엠", "086520.KS": "에코프로",
+            "247540.KQ": "에코프로비엠", "086520.KQ": "에코프로",
             "003550.KS": "LG", "028260.KS": "삼성물산",
         }
 
@@ -219,7 +219,7 @@ def fetch_kr_movers_direct():
                 vol = int(df["Volume"].iloc[-1]) if "Volume" in df.columns else 0
                 prev_vol = int(df["Volume"].iloc[-2]) if "Volume" in df.columns and len(df) >= 2 else 0
                 vol_change = ((vol - prev_vol) / prev_vol * 100) if prev_vol > 0 else 0
-                results.append({"ticker": t.replace(".KS", ""), "name": name, "price": cur, "change_percent": round(cp, 2), "volume": vol, "volume_change": round(vol_change, 1)})
+                results.append({"ticker": t.split(".")[0], "name": name, "price": cur, "change_percent": round(cp, 2), "volume": vol, "volume_change": round(vol_change, 1)})
             except Exception:
                 continue
 
@@ -516,7 +516,7 @@ def fetch_smart_scores(market: str = "KR"):
                 "005380.KS", "006400.KS", "051910.KS", "035420.KS",
                 "035720.KS", "068270.KS", "105560.KS", "055550.KS",
                 "000270.KS", "012330.KS", "066570.KS", "003670.KS",
-                "015760.KS", "009150.KS", "247540.KS", "086520.KS",
+                "015760.KS", "009150.KS", "247540.KQ", "086520.KQ",
                 "003550.KS", "028260.KS", "017670.KS", "030200.KS",
             ]
         else:
@@ -651,23 +651,13 @@ if page == "📊 글로벌 시장":
             st.info(f"{emoji} **{title}** — {msg}")
         with fg_col:
             # Fear & Greed mini gauge
-            if server_up:
-                briefing_fg = fetch_api("/briefing/today")
-                fg_score = briefing_fg.get("fear_greed_score", 50) if briefing_fg else 50
-            else:
-                fg_score = 50
-            if fg_score >= 75:
-                fg_label = "극도의 탐욕"
-            elif fg_score >= 55:
-                fg_label = "탐욕"
-            elif fg_score >= 45:
-                fg_label = "중립"
-            elif fg_score >= 25:
-                fg_label = "공포"
-            else:
-                fg_label = "극도의 공포"
-            fg_color = "#FF5247" if fg_score < 40 else "#00C073" if fg_score > 60 else "#8B95A1"
-            st.markdown(f'<div style="text-align:center"><span style="font-size:1.8rem;font-weight:800;color:{fg_color}">{fg_score}</span><br/><span style="font-size:0.8rem;color:#8B95A1">F&G: {fg_label}</span></div>', unsafe_allow_html=True)
+            briefing_fg = fetch_api("/briefing/today") if server_up else None
+            fg_score = briefing_fg.get("fear_greed_score") if briefing_fg else None
+            if fg_score is not None:
+                fg_label = ("극도의 탐욕" if fg_score >= 75 else "탐욕" if fg_score >= 55 else "중립" if fg_score >= 45
+                            else "공포" if fg_score >= 25 else "극도의 공포")
+                fg_color = "#FF5247" if fg_score < 40 else "#00C073" if fg_score > 60 else "#8B95A1"
+                st.markdown(f'<div style="text-align:center"><span style="font-size:1.8rem;font-weight:800;color:{fg_color}">{fg_score}</span><br/><span style="font-size:0.8rem;color:#8B95A1">F&G: {fg_label}</span></div>', unsafe_allow_html=True)
 
         # ═══ Market Selector — 모든 섹션을 연동 ═══
         market_options = {"🇺🇸 미국 시장": "US", "🇰🇷 한국 시장": "KR", "🪙 코인": "Coin"}
@@ -1005,7 +995,7 @@ elif page == "📋 브리핑":
         with col1:
             st.markdown(f"### 📰 {briefing.get('title', '시장 브리핑')}")
             st.markdown(f"**날짜:** {briefing.get('date', 'N/A')}")
-            st.markdown(f"**감성:** {briefing.get('sentiment', 'N/A')}")
+            st.markdown(f"**감성:** {briefing.get('market_sentiment', 'N/A')}")
             st.divider()
 
             summary = briefing.get("us_summary") or briefing.get("content", "")
@@ -1016,8 +1006,11 @@ elif page == "📋 브리핑":
 
         with col2:
             # Fear & Greed Gauge
-            fg_score = briefing.get("fear_greed_score", 50)
+            fg_score = briefing.get("fear_greed_score")
             st.markdown("#### 공포 & 탐욕 지수")
+            if fg_score is None:
+                st.info("공포탐욕지수를 받아오지 못했습니다.")
+                st.stop()
 
             fig = go.Figure(go.Indicator(
                 mode="gauge+number",
@@ -1590,7 +1583,7 @@ elif page == "📈 종목 상세":
 # ═══════════════════════════════════════════
 elif page == "🎯 스마트 스코어":
     st.markdown('<p class="main-header">🎯 스마트 스코어</p>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">다중 팩터 분석으로 수급 이상 종목을 찾아냅니다. (기관 매집 40% + 모멘텀 30% + 거래량 폭증 30%)</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sub-header">다중 팩터 분석으로 수급 이상 종목을 찾아냅니다. (거래량·양봉 기반 매집 추정 40% + 모멘텀 30% + 거래량 폭증 30%). 실제 기관 수급이 아닙니다.</p>', unsafe_allow_html=True)
     st.divider()
 
     # 시장 선택
@@ -1635,7 +1628,7 @@ elif page == "🎯 스마트 스코어":
                         <span style="color:{chg_color};font-weight:700;font-size:1rem">{chg_str}</span>
                     </div>
                     <div style="margin-top:6px;font-size:0.8rem;color:#8B95A1">
-                        기관매집 {s['inst_score']:.0f} · 모멘텀 {s['momentum_score']:.0f} · 거래량 {s['volume_score']:.0f}
+                        매집추정 {s['inst_score']:.0f} · 모멘텀 {s['momentum_score']:.0f} · 거래량 {s['volume_score']:.0f}
                     </div>
                     {f'<div style="margin-top:6px">{anomaly_badge}</div>' if anomaly_badge else ''}
                 </div>
@@ -1765,7 +1758,7 @@ elif page == "🎯 스마트 스코어":
                 sc_color = "#FF5247" if sc >= 70 else "#FF9F43" if sc >= 50 else "#8B95A1"
                 st.markdown(f'<span style="color:{sc_color};font-weight:800;font-size:1.1rem">{sc}</span>', unsafe_allow_html=True)
             with rc4:
-                st.caption(f"기관 {s['inst_score']:.0f}")
+                st.caption(f"매집추정 {s['inst_score']:.0f}")
             with rc5:
                 st.caption(f"모멘텀 {s['momentum_score']:.0f}")
             with rc6:
@@ -1774,7 +1767,7 @@ elif page == "🎯 스마트 스코어":
         st.divider()
         st.caption("""
         **스코어링 기준 안내**
-        - 🏦 **기관 매집 (40%)**: 최근 3일간 양봉 + 거래량 증가 동반 시 기관/외인 매집으로 추정
+        - 🏦 **매집 추정 (40%)**: 최근 3일간 양봉 + 거래량 증가 동반 시 기관/외인 매집으로 추정
         - 📈 **모멘텀 (30%)**: VWAP(거래량 가중 평균가) 돌파 여부 + 5일 이동평균선 이격도
         - 📊 **거래량 폭증 (30%)**: 20일 평균 대비 당일 거래량 비율
         - ⚡ **Anomaly**: 10거래일 중 전반부 소외 → 후반부 수급 급증 패턴 감지 시 보너스 +10점

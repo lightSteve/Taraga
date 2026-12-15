@@ -45,3 +45,10 @@ Thumbs.db
 
 # Streamlit secrets (NEVER commit)
 .streamlit/secrets.toml
+
+# 로컬 터미널
+.venv/
+/data/
+.coverage
+.pytest_cache/
+.ruff_cache/

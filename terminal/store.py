@@ -1,0 +1,457 @@
+"""데이터를 뒤에서 미리 받아 메모리에 두는 저장소. 화면 요청은 외부 API를 기다리지 않는다."""
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from . import analytics
+from .config import Settings
+from .db import Database
+from .master import Stock, load_stocks
+from .providers import MARKETS, Provider, ProviderError, Row
+from .providers.demo import DemoProvider
+from .providers.kis import KisProvider, previous_day
+from .providers.yahoo import YahooProvider, fetch_global
+
+logger = logging.getLogger(__name__)
+
+KST = ZoneInfo("Asia/Seoul")
+HISTORY_DAYS = 120
+MAX_PAGES = 6
+DAILY_WORKERS = 6
+MARKET_INTERVAL = 20
+SCAN_INTERVAL = 120
+CLOSED_INTERVAL = 600
+GLOBAL_INTERVAL = 300
+DAILY_INTERVAL = 1800
+RETRY_INTERVAL = 30
+STALE_AFTER = 360
+FINAL_AT = "1830"
+ESTIMATE_TTL = 300
+MAX_ONDEMAND = 60
+
+
+def make_provider(settings: Settings) -> Provider:
+    if settings.demo:
+        return DemoProvider()
+    if settings.has_kis:
+        return KisProvider(settings.kis_key or "", settings.kis_secret or "", settings.data_dir, settings.kis_rps)
+    return YahooProvider()
+
+
+def in_window(now: datetime, start: int, end: int) -> bool:
+    return now.weekday() < 5 and start <= now.hour * 100 + now.minute < end
+
+
+def last_settled_day(now: datetime) -> str:
+    """투자자별 매매가 확정된 가장 최근 날짜 후보. 당일 자료는 장 마감 후에만 쓴다."""
+    settled = now if now.hour * 100 + now.minute >= 1550 else now - timedelta(days=1)
+    return settled.strftime("%Y%m%d")
+
+
+class Store:
+    def __init__(self, settings: Settings, db: Database, provider: Provider | None = None,
+                 clock: Callable[[], datetime] = lambda: datetime.now(KST)) -> None:
+        self.settings, self.db, self.clock = settings, db, clock
+        self.provider = provider or make_provider(settings)
+        self.stocks: dict[str, Stock] = {}
+        self.quotes: dict[str, Row] = {}
+        self.markets: dict[str, Row] = {}
+        self.market_history: dict[str, list[Row]] = {}
+        self.history: dict[str, list[Row]] = {}
+        self.summaries: dict[str, Row] = {}
+        self.scores: dict[str, Row] = {}
+        self.validation: Row | None = None
+        self.global_groups: list[Row] = []
+        self.status: dict[str, Row] = {}
+        self._trading: dict[str, bool] = {}
+        self._synced: dict[str, datetime] = {}
+        self._extra: dict[str, float] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._estimates: dict[str, tuple[float, list[Row]]] = {}
+        self._tasks: list[asyncio.Task[None]] = []
+
+    # ── 수명 주기 ──
+    async def start(self) -> None:
+        jobs: list[tuple[str, Callable[[], Awaitable[None]], Callable[[], float]]] = [
+            ("market", self.refresh_market, lambda: self._pace(max(MARKET_INTERVAL, self.provider.quote_interval / 5))),
+            ("quotes", self.refresh_quotes, lambda: self._pace(self.provider.quote_interval)),
+            ("daily", self.refresh_daily, lambda: DAILY_INTERVAL),
+            ("global", self.refresh_global, lambda: GLOBAL_INTERVAL),
+        ]
+        if self.provider.name == "kis":
+            jobs.append(("scan", self.refresh_scan, lambda: self._pace(SCAN_INTERVAL)))
+        self._tasks = [asyncio.create_task(self._run(jobs), name="store")]
+
+    async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.provider.close()
+
+    def _pace(self, seconds: float) -> float:
+        busy = in_window(self.clock(), 850, 1550) and self.trading_today() is not False
+        return seconds if busy else max(seconds, CLOSED_INTERVAL)
+
+    def trading_today(self) -> bool | None:
+        return self._trading.get(self.clock().strftime("%Y%m%d"))
+
+    def live(self) -> bool:
+        """정규장(09:00~15:30)이 열려 있는지. 휴장일이면 False."""
+        return in_window(self.clock(), 900, 1530) and self.trading_today() is not False
+
+    def session_name(self) -> str:
+        now = self.clock()
+        if now.weekday() >= 5 or self.trading_today() is False:
+            return "휴장일"
+        return "장중" if self.live() else "장 시작 전" if now.hour < 9 else "장 마감"
+
+    async def _run(self, jobs: list[tuple[str, Callable[[], Awaitable[None]], Callable[[], float]]]) -> None:
+        while not self.stocks:
+            await self.attempt("master", self.refresh_master)
+            if not self.stocks:
+                await asyncio.sleep(RETRY_INTERVAL)
+        # 일별 작업이 시세 공급자의 묶음 조회 결과를 재사용하므로 시세를 먼저 한 번 받는다.
+        await self.attempt("quotes", self.refresh_quotes)
+        await asyncio.gather(*(self._loop(*job) for job in jobs), self._master_loop())
+
+    async def _master_loop(self) -> None:
+        while True:
+            await asyncio.sleep(6 * 3600)
+            await self.attempt("master", self.refresh_master)
+
+    async def _loop(self, name: str, job: Callable[[], Awaitable[None]], interval: Callable[[], float]) -> None:
+        if name == "quotes" and self.quotes:
+            await asyncio.sleep(interval())
+        while True:
+            ok = await self.attempt(name, job)
+            await asyncio.sleep(interval() if ok else RETRY_INTERVAL)
+
+    async def attempt(self, name: str, job: Callable[[], Awaitable[None]]) -> bool:
+        """실패해도 이전 데이터는 남기고, 실패 사실은 상태에 기록해 화면에 보여준다."""
+        before = self.status.get(name, {})
+        try:
+            await job()
+        except ProviderError as exc:
+            logger.warning("%s 갱신 실패: %s", name, exc)
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - 한 작업의 오류가 다른 갱신을 멈추면 안 된다
+            logger.exception("%s 갱신 중 오류", name)
+            error = f"처리 중 오류가 났습니다 ({type(exc).__name__})."
+        else:
+            self.status = {**self.status, name: {"ok_at": time.time(), "error": None}}
+            return True
+        self.status = {**self.status, name: {"ok_at": before.get("ok_at"), "error": error}}
+        return False
+
+    # ── 갱신 작업 ──
+    async def refresh_master(self) -> None:
+        self.stocks = await load_stocks(self.settings.data_dir / "master")
+
+    def universe(self) -> list[Stock]:
+        """시가총액 상위 보통주. 거래정지 종목과 우선주는 뺀다."""
+        picked = []
+        for market in MARKETS:
+            members = [s for s in self.stocks.values()
+                       if s.market == market and s.code.endswith("0") and "거래정지" not in s.flags]
+            picked += members[:self.provider.universe[market]]
+        return picked
+
+    def _watched(self) -> list[Stock]:
+        saved = [r["code"] for r in self.db.rows("SELECT DISTINCT code FROM watchlist")]
+        recent = sorted(self._extra, key=self._extra.__getitem__)[-MAX_ONDEMAND:]
+        return [self.stocks[c] for c in dict.fromkeys(saved + recent) if c in self.stocks]
+
+    async def refresh_quotes(self) -> None:
+        wanted = {s.code: s for s in self.universe() + self._watched()}
+        await self._update_quotes(list(wanted.values()))
+
+    async def _update_quotes(self, stocks: list[Stock]) -> None:
+        """받는 동안 다른 갱신이 끝났을 수 있으므로, 응답이 온 뒤의 값에 합치고 더 새로운 시세를 남긴다."""
+        fresh = await self.provider.quotes(stocks)
+        kept = {c: q for c, q in fresh.items() if q["at"] >= self.quotes.get(c, {}).get("at", 0)}
+        self.quotes = {**self.quotes, **kept}
+
+    def is_stale(self, code: str) -> bool:
+        """장중인데 여러 번 갱신을 놓친 시세."""
+        limit = max(STALE_AFTER, self.provider.quote_interval * 2.5)
+        return self.live() and time.time() - self.quotes[code]["at"] > limit
+
+    async def refresh_scan(self) -> None:
+        await self._update_quotes(list(self.stocks.values()))
+
+    async def refresh_market(self) -> None:
+        today = self.clock().strftime("%Y%m%d")
+        if today not in self._trading and (known := await self._ask_trading(today)) is not None:
+            self._trading = {today: known}
+        fetched = await asyncio.gather(*(self.provider.market(m) for m in MARKETS))
+        self.markets = dict(zip(MARKETS, fetched, strict=False))
+        now = self.clock()
+        if not self.live() or not self.provider.has_flows or self.provider.name == "demo":
+            return
+        for market, row in self.markets.items():
+            if row["flows"]:
+                self.db.save_intraday({"market": market, "d": now.strftime("%Y%m%d"), "t": now.strftime("%H:%M"),
+                                       "c": row["price"], **{k: row["flows"][k] for k in "fip"}})
+
+    async def _ask_trading(self, day: str) -> bool | None:
+        try:
+            return await self.provider.trades_on(day)
+        except ProviderError as exc:
+            logger.warning("휴장일 확인 실패, 평일 기준으로 판단: %s", exc)
+            return None
+
+    async def refresh_global(self) -> None:
+        self.global_groups = await fetch_global()
+
+    async def refresh_daily(self) -> None:
+        end = last_settled_day(self.clock())
+        for market in MARKETS:
+            rows = await self._pages(lambda day, m=market: self.provider.market_daily(m, day), end)
+            if rows:
+                self.db.save_market_daily(market, rows)
+            self.market_history = {**self.market_history, market: self._market_rows(market, end)}
+        latest = self.market_history["KOSPI"][-1]["d"] if self.market_history["KOSPI"] else end
+        wanted = list({s.code: s for s in self.universe() + self._watched()}.values())
+        # 이미 저장된 과거로 먼저 화면을 채운 뒤 새 자료를 받는다.
+        self._load_history([s.code for s in wanted])
+        await self._analyze()
+        gate, errors = asyncio.Semaphore(DAILY_WORKERS), []
+
+        async def sync(stock: Stock) -> None:
+            async with gate:
+                try:
+                    await self.sync_stock(stock, latest)
+                except ProviderError as exc:
+                    errors.append(str(exc))
+
+        await asyncio.gather(*(sync(s) for s in wanted))
+        self._load_history([s.code for s in wanted])
+        await self._analyze()
+        if errors and len(errors) > len(wanted) * 0.1:
+            raise ProviderError(f"종목 {len(errors)}개의 일별 수급을 받지 못했습니다: {errors[0]}")
+
+    async def sync_stock(self, stock: Stock, latest: str) -> None:
+        # 가격만 있는 행은 수급 공급자로 바꾼 뒤 다시 받아야 하므로 세지 않는다.
+        usable = "AND f IS NOT NULL" if self.provider.has_flows else ""
+        have = self.db.one(f"SELECT MAX(d) AS last, COUNT(*) AS n FROM stock_daily WHERE code=? {usable}", (stock.code,))
+        if have and have["last"] and have["last"] >= latest and have["n"] >= analytics.MIN_HISTORY and self._is_final(stock, latest):
+            return
+        need = HISTORY_DAYS if not have or have["n"] < analytics.MIN_HISTORY else 1
+        rows = await self._pages(lambda day: self.provider.stock_daily(stock, day), latest, need, have and have["last"])
+        if rows:
+            self.db.save_stock_daily(stock.code, rows)
+        self._synced = {**self._synced, stock.code: self.clock()}
+
+    def _is_final(self, stock: Stock, latest: str) -> bool:
+        """당일 수급은 저녁까지 정정될 수 있어, 확정 시각 이후에 받은 것만 최종으로 본다."""
+        now, synced = self.clock(), self._synced.get(stock.code)
+        if latest < now.strftime("%Y%m%d"):
+            return True
+        return synced is not None and synced.strftime("%Y%m%d%H%M") >= latest + FINAL_AT
+
+    async def _pages(self, fetch: Callable[[str], Awaitable[list[Row]]], end: str, need: int = HISTORY_DAYS,
+                     known: str | None = None) -> list[Row]:
+        """끝 날짜에서 과거로 넘기며 모은다. 저장해둔 날짜(known)에 닿으면 멈춘다."""
+        found: dict[str, Row] = {}
+        cursor = end
+        for _ in range(MAX_PAGES):
+            page = [r for r in await fetch(cursor) if r["d"] <= end]
+            fresh = {r["d"]: r for r in page if r["d"] not in found}
+            if not fresh:
+                break
+            found |= fresh
+            oldest = min(fresh)
+            if (known and oldest <= known) or (need > 1 and len(found) >= need):
+                break
+            cursor = previous_day(oldest)
+        return [found[d] for d in sorted(found)]
+
+    def _load_history(self, codes: list[str]) -> None:
+        self.history = {**self.history, **{c: rows for c in codes if (rows := self._stock_rows(c))}}
+
+    def _stock_rows(self, code: str) -> list[Row]:
+        rows = self.db.rows("SELECT * FROM stock_daily WHERE code=? ORDER BY d DESC LIMIT ?", (code, HISTORY_DAYS))
+        return rows[::-1]
+
+    def _market_rows(self, market: str, end: str) -> list[Row]:
+        rows = self.db.rows("SELECT * FROM market_daily WHERE market=? AND d<=? ORDER BY d DESC LIMIT ?",
+                            (market, end, HISTORY_DAYS))
+        return rows[::-1]
+
+    async def _analyze(self) -> None:
+        universe = {s.code for s in self.universe()}
+        every = dict(self.history)
+        latest = self._latest(every[c][-1]["d"] for c in universe & every.keys())
+        # 마지막 날짜가 다른 종목을 섞으면 기간이 어긋나므로 같은 날짜까지 받은 종목만 비교한다.
+        history = {c: every[c] for c in universe & every.keys() if every[c][-1]["d"] == latest}
+
+        def compute() -> tuple[dict[str, Row], dict[str, Row], Row | None]:
+            summaries = {c: s for c, rows in every.items() if (s := analytics.summarize_flows(rows))}
+            return summaries, analytics.score_universe(history), analytics.validate_score(history)
+
+        self.summaries, self.scores, self.validation = await asyncio.to_thread(compute)
+
+    # ── 종목 상세 (처음 보는 종목만 즉석 조회) ──
+    async def ensure_stock(self, stock: Stock) -> None:
+        self._extra = {**self._extra, stock.code: time.time()}
+        async with self._locks.setdefault(stock.code, asyncio.Lock()):  # 같은 종목을 동시에 두 번 받지 않는다
+            tasks = []
+            if stock.code not in self.quotes:
+                tasks.append(self._quote_one(stock))
+            if stock.code not in self.history:
+                tasks.append(self._history_one(stock))
+            await asyncio.gather(*tasks)
+        self._forget_old()
+
+    def is_cached(self, code: str) -> bool:
+        return code in self.quotes and code in self.history
+
+    def _forget_old(self) -> None:
+        """즉석 조회한 종목은 최근 것만 메모리에 둔다. 저장된 기록은 DB에 남는다."""
+        if len(self._extra) <= MAX_ONDEMAND:
+            return
+        keep = {s.code for s in self.universe() + self._watched()}
+        self._extra = {c: t for c, t in self._extra.items() if c in keep}
+        self.history = {c: rows for c, rows in self.history.items() if c in keep}
+        self.summaries = {c: s for c, s in self.summaries.items() if c in keep}
+
+    async def _quote_one(self, stock: Stock) -> None:
+        await self._update_quotes([stock])
+
+    async def _history_one(self, stock: Stock) -> None:
+        days = self.market_history.get("KOSPI")
+        await self.sync_stock(stock, days[-1]["d"] if days else last_settled_day(self.clock()))
+        self._load_history([stock.code])
+        if summary := analytics.summarize_flows(self.history.get(stock.code, [])):
+            self.summaries = {**self.summaries, stock.code: summary}
+
+    async def estimate(self, stock: Stock) -> list[Row]:
+        at, rows = self._estimates.get(stock.code, (0.0, []))
+        if time.time() - at < ESTIMATE_TTL or not self.live():
+            return rows if time.time() - at < ESTIMATE_TTL else []
+        try:
+            rows = await self.provider.estimate(stock)
+        except ProviderError as exc:
+            logger.info("장중 가집계 없음 (%s): %s", stock.code, exc)
+            rows = []
+        self._estimates = {**self._estimates, stock.code: (time.time(), rows)}
+        return rows
+
+    # ── 화면용 조회 ──
+    @staticmethod
+    def _latest(days: Iterable[str]) -> str | None:
+        return max(days, default=None)
+
+    def brief(self, code: str) -> Row:
+        stock, quote = self.stocks[code], self.quotes.get(code, {})
+        return {"code": code, "name": stock.name, "market": stock.market, "sector": stock.sector, "cap": stock.cap,
+                "flags": stock.flags, "price": quote.get("price"), "pct": quote.get("pct"), "value": quote.get("value"),
+                "stale": bool(quote) and self.is_stale(code)}
+
+    def meta(self) -> Row:
+        return {"provider": self.provider.name, "label": self.provider.label, "has_flows": self.provider.has_flows,
+                "open": self.live(), "session": self.session_name(), "now": time.time(), "status": self.status, "ready": bool(self.quotes)}
+
+    def overview(self, min_value: float, limit: int) -> Row:
+        today = self.clock().strftime("%Y%m%d")
+        markets = {}
+        for name, row in self.markets.items():
+            intraday = self.db.rows("SELECT t, c, f, i, p FROM market_intraday WHERE market=? AND d=? ORDER BY t",
+                                    (name, today))
+            markets[name] = {**row, "summary": analytics.describe_market(row["flows"], row["pct"], self.live()), "intraday": intraday,
+                             "history": [{k: r[k] for k in ("d", "c", "f", "i", "p")} for r in self.market_history.get(name, [])[-60:]]}
+        live = [c for c, q in self.quotes.items() if c in self.stocks and (q.get("value") or 0) >= min_value
+                and q.get("volume") and "거래정지" not in self.stocks[c].flags and not self.is_stale(c)]
+        by_pct = sorted(live, key=lambda c: self.quotes[c]["pct"], reverse=True)
+        by_value = sorted(live, key=lambda c: self.quotes[c]["value"], reverse=True)
+        return {
+            "markets": markets, "scanned": len(self.quotes),
+            "up": [self.brief(c) for c in by_pct[:limit] if self.quotes[c]["pct"] > 0],
+            "down": [self.brief(c) for c in by_pct[::-1][:limit] if self.quotes[c]["pct"] < 0],
+            "active": [self.brief(c) for c in by_value[:limit]],
+        }
+
+    def flow_table(self, investor: str, days: int, side: str, market: str, limit: int) -> Row:
+        key, rows = str(days), []
+        sign = 1 if side == "buy" else -1
+        tracked = {s.code for s in self.universe()}
+        ready = tracked & self.summaries.keys()
+        latest = self._latest(self.summaries[c]["as_of"] for c in ready)
+        missing = len(tracked) - sum(self.summaries[c]["as_of"] == latest for c in ready)
+        for code in (c for c in ready if self.summaries[c]["as_of"] == latest):
+            summary, period = self.summaries[code], self.summaries[code]["periods"].get(key)
+            if period is None or (market != "ALL" and self.stocks[code].market != market):
+                continue
+            if investor == "both":
+                if period["f"] * sign <= 0 or period["i"] * sign <= 0:
+                    continue
+                net, ratio, run = period["fi"], period["fi_ratio"], summary["streak"]["fi"]
+            else:
+                net, ratio, run = period[investor], period[f"{investor}_ratio"], summary["streak"][investor]
+            if net * sign > 0:
+                rows.append({**self.brief(code), "net": net, "ratio": ratio, "streak": run, "ret": period["ret"],
+                             "f": period["f"], "i": period["i"], "p": period["p"]})
+        rows = sorted(rows, key=lambda r: r["net"] * sign, reverse=True)
+        return {"rows": rows[:limit], "total": len(rows), "as_of": latest, "tracked": len(tracked), "missing": missing}
+
+    def heatmap(self) -> list[Row]:
+        sectors: dict[str, list[Row]] = {}
+        latest = self._latest(s["as_of"] for s in self.summaries.values())
+        for stock in self.universe():
+            if stock.code in self.quotes:
+                summary, brief = self.summaries.get(stock.code), self.brief(stock.code)
+                five = summary["periods"].get("5", {}) if summary and summary["as_of"] == latest else {}
+                item = {**brief, "pct": None if brief["stale"] else brief["pct"], "f5": five.get("f_ratio"), "i5": five.get("i_ratio")}
+                sectors.setdefault(stock.sector, []).append(item)
+        return [{"sector": name, "cap": sum(i["cap"] for i in items), "items": items}
+                for name, items in sorted(sectors.items(), key=lambda kv: -sum(i["cap"] for i in kv[1]))]
+
+    def score_table(self, market: str) -> Row:
+        rows = [{**self.brief(c), **s, "streak": self.summaries[c]["streak"]["fi"],
+                 "ret20": self.summaries[c]["periods"].get("20", {}).get("ret")}
+                for c, s in self.scores.items()
+                if c in self.stocks and c in self.summaries and market in ("ALL", self.stocks[c].market)]
+        return {"rows": sorted(rows, key=lambda r: -r["score"]), "validation": self.validation,
+                "labels": analytics.SCORE_LABELS, "weights": analytics.SCORE_WEIGHTS}
+
+    def _today_bar(self, code: str, rows: list[Row]) -> Row | None:
+        """확정 전인 오늘 봉. 휴장일에는 시세가 마지막 봉과 같으므로 만들지 않는다."""
+        quote, now = self.quotes.get(code), self.clock()
+        if not quote or not rows or now.weekday() >= 5 or now.hour < 9:
+            return None
+        today, last = quote.get("d") or now.strftime("%Y%m%d"), rows[-1]
+        if today <= last["d"] or not quote["volume"] or quote["volume"] == last["vol"]:
+            return None
+        return {"d": today, "o": quote["open"], "h": quote["high"], "l": quote["low"], "c": quote["price"],
+                "vol": quote["volume"], "val": quote["value"], "f": None, "i": None, "p": None, "pension": None}
+
+    async def stock_detail(self, code: str) -> Row:
+        stock = self.stocks[code]
+        await self.ensure_stock(stock)
+        rows = self.history.get(code, [])
+        return {**self.brief(code), "quote": self.quotes.get(code), "history": rows, "today": self._today_bar(code, rows), "flows": self.summaries.get(code),
+                "lines": analytics.describe_stock(rows), "drivers": analytics.drivers(rows),
+                "score": self.scores.get(code), "estimate": await self.estimate(stock)}
+
+    def search(self, query: str, limit: int = 12) -> list[Row]:
+        q = query.strip().lower()
+        if not q:
+            return []
+        hits = [s for s in self.stocks.values() if q in s.name.lower() or s.code.startswith(q.upper())]
+        hits = sorted(hits, key=lambda s: (s.name.lower() != q, not s.name.lower().startswith(q), -s.cap))
+        return [self.brief(s.code) for s in hits[:limit]]
+
+    def watchlist(self, user_id: int) -> list[Row]:
+        saved = self.db.rows("SELECT code FROM watchlist WHERE user_id=? ORDER BY added_at", (user_id,))
+        rows: list[dict[str, Any]] = []
+        for code in (r["code"] for r in saved if r["code"] in self.stocks):
+            summary = self.summaries.get(code, {})
+            rows.append({**self.brief(code), "five": summary.get("periods", {}).get("5"),
+                         "streak": summary.get("streak"), "score": self.scores.get(code, {}).get("score"),
+                         "spark": [r["c"] for r in self.history.get(code, [])[-30:]]})
+        return rows

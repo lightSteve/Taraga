@@ -1,0 +1,154 @@
+import asyncio
+from datetime import datetime
+
+import pytest
+from conftest import FakeProvider
+
+from terminal.master import HEAD_BYTES, KOSPI_WIDTHS, parse_master, parse_sectors
+from terminal.providers import ProviderError
+from terminal.store import KST, Store, last_settled_day
+
+
+@pytest.fixture
+async def store(settings, db, stocks, clock):
+    s = Store(settings, db, FakeProvider(), clock)
+    s.stocks = stocks
+    for job in (s.refresh_quotes, s.refresh_market, s.refresh_daily):
+        await job()
+    return s
+
+
+def at(hour, minute, day=15):
+    return datetime(2026, 12, day, hour, minute, tzinfo=KST)
+
+
+@pytest.mark.parametrize(("now", "name"), [((9, 0), "장중"), ((8, 55), "장 시작 전"), ((15, 40), "장 마감"), ((10, 0, 13), "휴장일")])
+def test_session_name_follows_the_regular_session(settings, db, now, name):
+    assert Store(settings, db, FakeProvider(), lambda: at(*now)).session_name() == name
+
+
+def test_last_settled_day():
+    assert last_settled_day(at(10, 0)) == "20261214"
+    assert last_settled_day(at(16, 0)) == "20261215"
+
+
+async def test_history_is_paged_back_then_updated_incrementally(store):
+    assert len(store.history["000010"]) == 80
+    calls = len(store.provider.daily_calls)
+    await store.refresh_daily()
+    assert len(store.provider.daily_calls) == calls
+
+
+async def test_price_only_rows_are_replaced_once_flows_are_available(store, db):
+    db.run("UPDATE stock_daily SET f=NULL WHERE code='000010'")
+    await store.refresh_daily()
+    assert all(r["f"] is not None for r in store.history["000010"])
+
+
+async def test_flow_table_filters_direction_and_market(store):
+    buys = store.flow_table("fi", 5, "buy", "ALL", 50)
+    sells = store.flow_table("f", 5, "sell", "ALL", 50)
+    assert {r["code"] for r in buys["rows"]} == {"000010", "000020"}
+    assert [r["code"] for r in sells["rows"]] == ["000030"]
+    assert [r["code"] for r in store.flow_table("both", 5, "buy", "KOSDAQ", 50)["rows"]] == ["000020"]
+
+
+async def test_halted_stocks_are_not_ranked(store):
+    assert "000040" not in {s.code for s in store.universe()}
+
+
+async def test_overview_has_both_directions_and_intraday(store):
+    data = store.overview(0, 10)
+    assert all(r["pct"] > 0 for r in data["up"]) and all(r["pct"] < 0 for r in data["down"])
+    assert data["markets"]["KOSPI"]["intraday"][0]["t"] == "11:00"
+
+
+async def test_failure_keeps_old_data_and_is_visible(store):
+    async def broken():
+        raise ProviderError("연결 실패")
+
+    assert await store.attempt("quotes", store.refresh_quotes)
+    assert not await store.attempt("quotes", broken)
+    assert store.status["quotes"]["error"] == "연결 실패"
+    assert store.status["quotes"]["ok_at"] and store.quotes
+
+
+async def test_search_ranks_exact_prefix_then_size(store):
+    assert [r["code"] for r in store.search("전자")] == ["000010", "000020"]
+    assert store.search("000030")[0]["name"] == "마바화학"
+    assert store.search("  ") == []
+
+
+async def test_detail_adds_todays_unsettled_bar(store):
+    detail = await store.stock_detail("000010")
+    assert detail["today"]["d"] == "20261215"
+    assert detail["today"]["f"] is None
+
+
+def test_master_parser_reads_sector_cap_and_flags():
+    def line(group, code, name, halted):
+        fields = ["0"] * len(KOSPI_WIDTHS)
+        fields[0], fields[2], fields[3], fields[4] = group, "0027", "0013", "0000"
+        fields[34], fields[37], fields[-5] = halted, "02", "000010000"
+        body = b"".join(f.ljust(w).encode()[:w] for f, w in zip(fields, KOSPI_WIDTHS, strict=True))
+        return code.ljust(9).encode() + b"KR".ljust(12) + name.encode("cp949").ljust(HEAD_BYTES - 21) + body
+
+    sectors = parse_sectors("00013전기·전자   ".encode("cp949"))
+    raw = b"\n".join([line("ST", "005930", "삼성전자", "Y"), line("EF", "069500", "KODEX 200", "N")])
+    (stock,) = parse_master(raw, "KOSPI", sectors)
+    assert (stock.name, stock.sector, stock.cap) == ("삼성전자", "전기·전자", 1e12)
+    assert stock.flags == ("거래정지", "투자경고")
+
+
+async def test_holiday_is_not_live_and_saves_no_intraday(settings, db, stocks, clock):
+    store = Store(settings, db, FakeProvider(), clock)
+    store.stocks, store.provider.trading = stocks, False
+    await store.refresh_market()
+    assert store.session_name() == "휴장일"
+    assert db.rows("SELECT * FROM market_intraday") == []
+
+
+async def test_slow_scan_does_not_overwrite_newer_quotes(store):
+    original = store.provider.quotes
+
+    async def slow(stocks):
+        rows = await original(stocks)
+        await asyncio.sleep(0.05)
+        return {c: {**q, "price": 1.0} for c, q in rows.items()}
+
+    store.provider.quotes = slow
+    scan = asyncio.create_task(store.refresh_scan())
+    await asyncio.sleep(0.01)
+    store.provider.quotes = original
+    await store.refresh_quotes()
+    await scan
+    assert store.quotes["000010"]["price"] == 100.0
+
+
+async def test_stale_quotes_leave_the_rankings_and_are_flagged(store):
+    store.quotes = {c: {**q, "at": 1.0} for c, q in store.quotes.items()}
+    assert store.overview(0, 10)["active"] == []
+    assert store.brief("000010")["stale"]
+
+
+async def test_stocks_missing_the_latest_day_are_not_ranked(store):
+    last = store.history["000010"][-1]["d"]
+    store.history["000010"] = store.history["000010"][:-1]
+    await store._analyze()
+    table = store.flow_table("fi", 5, "buy", "ALL", 50)
+    assert table["as_of"] == last
+    assert [r["code"] for r in table["rows"]] == ["000020"]
+    assert table["missing"] == 1
+
+
+async def test_same_day_flows_are_refetched_until_final(settings, db, stocks):
+    now = [at(16, 0)]
+    store = Store(settings, db, FakeProvider(), lambda: now[0])
+    store.stocks = stocks
+    today = now[0].strftime("%Y%m%d")
+    await store.sync_stock(stocks["000010"], today)
+    db.run("UPDATE stock_daily SET d=? WHERE code='000010' AND d=(SELECT MAX(d) FROM stock_daily)", (today,))
+    for hour, expected in ((17, True), (19, True), (20, False)):
+        now[0], before = at(hour, 0), len(store.provider.daily_calls)
+        await store.sync_stock(stocks["000010"], today)
+        assert (len(store.provider.daily_calls) > before) is expected

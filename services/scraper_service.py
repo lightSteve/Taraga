@@ -200,37 +200,11 @@ class ScraperService:
             logger.warning(f"Retail scrape failed: {e}")
 
         if not results:
-            results = [
-                {"ticker": "TSLA", "name": "Tesla", "mentions": "2.4k mentions", "change_percent": 3.2, "type": "STOCK"},
-                {"ticker": "NVDA", "name": "NVIDIA", "mentions": "1.8k mentions", "change_percent": 5.7, "type": "STOCK"},
-                {"ticker": "SPY", "name": "S&P 500 ETF", "mentions": "1.5k mentions", "change_percent": 0.8, "type": "ETF"},
-                {"ticker": "AMD", "name": "AMD", "mentions": "1.2k mentions", "change_percent": -1.3, "type": "STOCK"},
-                {"ticker": "AAPL", "name": "Apple", "mentions": "950 mentions", "change_percent": 1.5, "type": "STOCK"},
-            ]
+            return []
 
         self._save_to_cache(cache_key, results)
         return results
 
     def get_institutional_picks(self, region: str = "US"):
-        """
-        Get institutional/analyst picks. Only US supported (curated).
-        KR/Coin have no free real-time data source.
-        """
-        if region != "US":
-            return []
-
-        cache_key = f"{self.CACHE_KEY_INSTITUTIONAL}_{region}"
-        cached = self._get_from_cache(cache_key)
-        if cached:
-            return cached
-
-        results = [
-            {"ticker": "MSFT", "name": "Microsoft", "rating": "Upgrade to Buy", "change_percent": 2.1, "type": "STOCK"},
-            {"ticker": "GOOGL", "name": "Alphabet", "rating": "Strong Buy", "change_percent": 1.8, "type": "STOCK"},
-            {"ticker": "QQQ", "name": "Nasdaq 100 ETF", "rating": "Overweight", "change_percent": 1.2, "type": "ETF"},
-            {"ticker": "JPM", "name": "JPMorgan", "rating": "Upgrade to Outperform", "change_percent": 0.9, "type": "STOCK"},
-            {"ticker": "LLY", "name": "Eli Lilly", "rating": "Buy Target Raised", "change_percent": 4.3, "type": "STOCK"},
-        ]
-
-        self._save_to_cache(cache_key, results)
-        return results
+        """무료로 쓸 수 있는 실제 기관 매수 데이터가 없어 빈 목록을 돌려준다."""
+        return []

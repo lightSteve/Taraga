@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _fetch_fear_greed() -> dict:
+def _fetch_fear_greed() -> dict | None:
     """Fetch CNN Fear & Greed Index (free, no API key needed)."""
     try:
         resp = requests.get(
@@ -35,17 +35,24 @@ def _fetch_fear_greed() -> dict:
         if resp.status_code == 200:
             data = resp.json()
             fg = data.get("fear_and_greed", {})
-            score = int(fg.get("score", 50))
+            score = int(fg["score"])
             rating = fg.get("rating", "Neutral")
             return {"score": score, "rating": rating}
     except Exception as e:
         logger.warning(f"Fear & Greed fetch failed: {e}")
 
-    return {"score": 50, "rating": "Neutral"}
+    return None  # 실패를 중립(50)으로 바꿔 보여주지 않는다
 
 
-def _sentiment_label(score: int) -> str:
+def _change(data: dict) -> float:
+    """공급자마다 다른 등락률 필드 이름을 흡수한다."""
+    return data.get("regularMarketChangePercent", data.get("change_percent", 0))
+
+
+def _sentiment_label(score: int | None) -> str:
     """Convert Fear & Greed score to Korean sentiment label."""
+    if score is None:
+        return "알 수 없음"
     if score >= 75:
         return "극도의 탐욕"
     elif score >= 55:
@@ -58,14 +65,15 @@ def _sentiment_label(score: int) -> str:
         return "극도의 공포"
 
 
-def _generate_summary(indices: dict, fg_score: int, sentiment: str) -> str:
+def _generate_summary(indices: dict, fg_score: int | None, sentiment: str) -> str:
     """Generate a Korean market summary from data."""
+    if "S&P 500" not in indices:
+        return ""
+
     parts = []
 
     # Overall market direction
-    sp_change = 0.0
-    if "S&P 500" in indices:
-        sp_change = indices["S&P 500"].get("change_percent", 0)
+    sp_change = _change(indices["S&P 500"])
 
     if sp_change >= 1.0:
         parts.append(
@@ -87,11 +95,12 @@ def _generate_summary(indices: dict, fg_score: int, sentiment: str) -> str:
     # Index details
     for name, data in indices.items():
         if name != "S&P 500":
-            cp = data.get("change_percent", 0)
+            cp = _change(data)
             parts.append(f"{name}: {cp:+.2f}%")
 
     # Sentiment
-    parts.append(f"시장 심리: {sentiment} (공포탐욕지수 {fg_score})")
+    if fg_score is not None:
+        parts.append(f"시장 심리: {sentiment} (공포탐욕지수 {fg_score})")
 
     return " ".join(parts)
 
@@ -119,7 +128,7 @@ def _create_briefing_for_today(db: Session) -> DailyBriefing:
         _fetch_fear_greed,
         ttl_minutes=TTL_FEAR_GREED,
     )
-    fg_score = fg_data.get("score", 50) if fg_data else 50
+    fg_score = fg_data.get("score") if fg_data else None
     # fg_rating available in fg_data["rating"] if needed
 
     # 3. Determine sentiment
@@ -132,8 +141,8 @@ def _create_briefing_for_today(db: Session) -> DailyBriefing:
     key_indices = {}
     for name, data in indices.items():
         key_indices[name] = {
-            "value": data.get("value", 0),
-            "change_percent": data.get("change_percent", 0),
+            "value": data.get("regularMarketPrice", data.get("value", 0)),
+            "change_percent": _change(data),
         }
 
     # 6. Save to DB
@@ -192,7 +201,7 @@ def get_today_briefing(db: Session = Depends(get_db)):
         "us_summary": briefing.us_summary or "",
         "market_sentiment": briefing.market_sentiment or "중립",
         "key_indices": briefing.key_indices_json or {},
-        "fear_greed_score": briefing.fear_greed_score or 50,
+        "fear_greed_score": briefing.fear_greed_score,
     }
 
 
@@ -211,5 +220,5 @@ def get_briefing_by_date(briefing_date: date, db: Session = Depends(get_db)):
         "us_summary": briefing.us_summary or briefing.content or "",
         "market_sentiment": briefing.market_sentiment or "중립",
         "key_indices": briefing.key_indices_json or {},
-        "fear_greed_score": briefing.fear_greed_score or 50,
+        "fear_greed_score": briefing.fear_greed_score,
     }

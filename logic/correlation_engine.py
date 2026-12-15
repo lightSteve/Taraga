@@ -76,9 +76,7 @@ class CorrelationEngine:
                     if not existing_group:
                         existing_group = {
                             "theme_name": theme.name,
-                            "us_change_percent": 2.5
-                            if "AI" in theme.name
-                            else -1.2,  # Mock logic for now
+                            "us_change_percent": None,
                             "reason": reason,
                             "my_stocks": [],
                         }
@@ -95,7 +93,7 @@ class CorrelationEngine:
                             "ticker": conn.child_stock_kr,
                             "name": stock_name,
                             "relation": conn.relation_type,
-                            "expected_flow": "UP",  # Mock logic
+                            "expected_flow": None,
                         }
                     )
 
@@ -124,41 +122,3 @@ class CorrelationEngine:
             )
 
         return tree
-
-    def get_us_impact_for_kr_symbol(self, kr_symbol: str) -> dict:
-        """Simple rule-based impact estimation for a given Korean symbol using US top gainers and theme keywords."""
-        try:
-            top_gainers = self.market_service.get_top_gainers(limit=50)
-        except Exception:
-            top_gainers = []
-
-        db = SessionLocal()
-        themes = db.query(Theme).all()
-        db.close()
-
-        theme_map = []
-        for theme in themes:
-            keywords = json.loads(theme.keywords) if theme.keywords else []
-            theme_map.append({"name": theme.name, "keywords": keywords})
-
-        matched = []
-        for g in top_gainers:
-            g_name = g.get("ticker") or g.get("symbol") or g.get("name", "")
-            g_name_lower = g_name.lower()
-            for t in theme_map:
-                for kw in t["keywords"]:
-                    if kw.lower() in g_name_lower:
-                        matched.append({"us_gainer": g_name, "theme": t["name"]})
-
-        summary = "No clear US-driven impact detected for this symbol."
-        if matched:
-            summary = f"Detected {len(matched)} potential US->KR links."
-
-        return {"symbol": kr_symbol, "summary": summary, "matches": matched}
-
-
-if __name__ == "__main__":
-    engine = CorrelationEngine()
-    result = engine.run_daily_analysis()
-    print("\n📋 Analysis Result:")
-    print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -4,6 +4,8 @@
 
 ![Project Status](https://img.shields.io/badge/Project-Active-green) ![Python](https://img.shields.io/badge/Backend-Python-3776AB) ![Flutter](https://img.shields.io/badge/App-Flutter-02569B) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
+> **내 컴퓨터에서 빠르게 쓰려면 [LOCAL.md](LOCAL.md)를 보세요.** `./start.command` 하나로 실행되는 국내 주식 수급 화면입니다.
+
 ## 📖 Introduction
 
 **Taraga(따라가)**는 밤사이 열린 미국 증시(The Cause)의 데이터와 뉴스를 분석하여, 당일 한국 증시(The Effect)에서 주목해야 할 **테마와 종목을 장 시작 전에 추천**해주는 모바일 애플리케이션 서비스입니다.

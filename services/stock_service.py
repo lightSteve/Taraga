@@ -100,25 +100,10 @@ class StockService:
         if hasattr(self.market_service, "get_sector_performance"):
             sector_data = self.market_service.get_sector_performance()
 
-        # Robust Fallback if API returns empty/insufficient data
-        if not sector_data or len(sector_data) < 3:
-            logger.warning("Using Mock Sector Data due to API failure")
-            sector_data = {
-                "XLK": {"change_percent": 1.45},  # Tech
-                "XLV": {"change_percent": -0.32},  # Health
-                "XLE": {"change_percent": 0.82},  # Energy
-                "XLY": {"change_percent": 1.12},  # Consumer Discretionary
-                "SOXX": {"change_percent": 2.34},  # Semiconductor
-                "IGV": {"change_percent": 1.89},  # Software
-                "LIT": {"change_percent": 0.45},  # Battery
-                "CARZ": {"change_percent": 0.95},  # Auto
-                "ITA": {"change_percent": -0.15},  # Defense
-                "BDRY": {"change_percent": 0.20},  # Shipping
-                "PEJ": {"change_percent": 0.65},  # Leisure
-                "XLF": {"change_percent": 0.12},  # Finance
-                "URA": {"change_percent": 1.05},  # Nuclear
-                "XLP": {"change_percent": -0.45},  # Consumer Staples
-            }
+        # 실제 섹터 등락률이 없으면 추정하지 않는다.
+        if not sector_data:
+            logger.warning("Sector data unavailable; skipping watchlist analysis")
+            return {"personal_matches": []}
 
         # 4. Prepare Groups
         groups_map = {}  # key: theme_name, value: group dict
@@ -157,8 +142,9 @@ class StockService:
                 continue
 
             # Check ETF Performance
-            etf_perf = sector_data.get(etf_ticker, {"change_percent": 0.0})
-            us_change = etf_perf.get("change_percent", 0.0)
+            us_change = sector_data.get(etf_ticker, {}).get("change_percent")
+            if us_change is None:
+                continue
 
             # Create Group if not exists
             if matched_sector not in groups_map:

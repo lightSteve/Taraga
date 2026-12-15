@@ -28,7 +28,7 @@ def get_watchlist(user_uuid: str, db: Session = Depends(get_db)):
     """
     user = db.query(User).filter(User.user_uuid == user_uuid).first()
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        return []
 
     watchlist_items = db.query(Watchlist).filter(Watchlist.user_id == user.id).all()
 
