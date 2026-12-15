@@ -4,6 +4,9 @@ import random
 import time
 from datetime import datetime, timedelta
 
+import numpy as np
+import pandas as pd
+
 from ..master import Stock
 from . import Row
 
@@ -76,6 +79,17 @@ class DemoProvider:
 
     async def estimate(self, stock: Stock) -> list[Row]:
         return [{"t": t, "f": 1000.0 * n, "i": -400.0 * n} for n, t in enumerate(("09:30", "10:00", "11:20"), 1)]
+
+    def panel(self, stocks: list[Stock]) -> dict[str, pd.DataFrame]:
+        rng, days = np.random.default_rng(7), self._days(LONG_DAYS + 40)
+        codes = [s.code for s in stocks]
+        moves = rng.standard_t(3, (len(days), len(codes))) * 0.018
+        close = 20000 * np.exp(np.cumsum(np.clip(moves, -0.25, 0.26), axis=0))
+        prev = np.vstack([np.full(len(codes), 20000.0), close[:-1]])
+        opened = prev * (1 + rng.normal(0, 0.006, close.shape))
+        value = np.array([max(s.cap * 0.004, 2e9) for s in stocks]) * rng.lognormal(0, 0.5, close.shape) * (1 + 60 * np.abs(moves))
+        table = {"o": opened, "h": np.maximum(opened, close) * 1.006, "l": np.minimum(opened, close) * 0.994, "c": close, "v": value / close}
+        return {k: pd.DataFrame(v, index=days, columns=codes) for k, v in table.items()}
 
     def fundamentals(self, stock: Stock) -> Row:
         rng = random.Random(stock.code + "fund")

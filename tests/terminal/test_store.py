@@ -1,6 +1,8 @@
 import asyncio
+import json
 from datetime import datetime
 
+import pandas as pd
 import pytest
 from conftest import FakeProvider
 
@@ -214,3 +216,32 @@ async def test_value_refresh_is_kept_for_a_week(store, monkeypatch):
     store.fundamentals = {c: {**e, "at": e["at"] - 2 * 86400} for c, e in store.fundamentals.items()}
     await store.refresh_value()
     assert calls.count("000020") == 2 and calls.count("000010") == 1
+
+
+async def test_leaders_are_saved_and_today_is_added_from_live_quotes(store, monkeypatch):
+    frames = {f: pd.DataFrame(1000.0, index=[f"2026{n // 28 + 1:02d}{n % 28 + 1:02d}" for n in range(320)], columns=list(store.stocks))
+              for f in ("o", "h", "l", "c")}
+    frames["v"] = frames["c"] * 0 + 5e7
+    calls = []
+
+    async def panel(stocks, start):
+        calls.append(start)
+        return frames
+
+    async def themes(cache, smallest, largest):
+        return {"전자": list(store.stocks)}
+
+    monkeypatch.setattr("terminal.store.fetch_panel", panel)
+    monkeypatch.setattr("terminal.store.load_themes", themes)
+    store.clock = lambda: datetime(2026, 12, 15, 11, 0, tzinfo=KST)
+    assert await store.leaders_view() == {"result": None}
+    await store.refresh_leaders()
+    store._panel = None
+    await store.refresh_leaders()
+    assert len(calls) == 1  # 저장한 일봉과 결과를 다시 쓴다
+    now = store.clock().timestamp()
+    store.quotes = {c: {"price": 1100.0, "open": 1000.0, "high": 1100.0, "low": 1000.0, "pct": 10.0, "volume": 1, "value": 2e11, "at": now} for c in store.stocks}
+    view = await store.leaders_view()
+    assert view["live"]["day"] == "20261215" and view["partial"]
+    assert {r["code"] for r in view["live"]["picks"]["breakout"]} == set(store.stocks)
+    json.dumps(view, allow_nan=False)

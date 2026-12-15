@@ -60,6 +60,39 @@ async def fetch_long_history(stocks: list[Stock]) -> tuple[dict[str, list[Row]],
     return history, {r["d"]: r["o"] for r in frame_rows(data, INDEX_SYMBOL["KOSPI"])}
 
 
+CHUNK = 200
+PANEL_DAYS = 560  # 달력 기준. 1년 검증에 앞선 60거래일이 더 필요하다
+PANEL_FIELDS = {"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"}
+
+
+def _panel_chunk(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
+    data = yf.download(symbols, start=start, group_by="column", progress=False, threads=THREADS, auto_adjust=False)
+    if data is None or data.empty:
+        raise ProviderError("야후 파이낸스가 빈 응답을 돌려줬습니다.")
+    return {key: data[name] for key, name in PANEL_FIELDS.items()}
+
+
+async def fetch_panel(stocks: list[Stock], start: str) -> dict[str, pd.DataFrame]:
+    """전 종목 일봉. 한 번에 다 받으면 메모리를 많이 써서 나눠 받는다."""
+    codes = {s.yahoo: s.code for s in stocks}
+    symbols, parts = list(codes), []
+    for n in range(0, len(symbols), CHUNK):
+        try:
+            parts.append(await asyncio.to_thread(_panel_chunk, symbols[n:n + CHUNK], start))
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"전 종목 일봉을 받지 못했습니다 ({type(exc).__name__}).") from exc
+    frames = {}
+    for key in PANEL_FIELDS:
+        frame = pd.concat([part[key] for part in parts], axis=1).sort_index()
+        frame.index = [day.strftime("%Y%m%d") for day in frame.index]
+        frames[key] = frame.rename(columns=codes).astype(float)
+    if frames["c"].notna().any().sum() < len(stocks) * 0.8:
+        raise ProviderError("전 종목 일봉이 많이 비어 있습니다.")
+    return frames
+
+
 class YahooProvider:
     name = "yahoo"
     label = "야후 파이낸스 (지연 시세)"

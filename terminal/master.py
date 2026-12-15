@@ -95,6 +95,21 @@ async def _load(client: httpx.AsyncClient, cache: Path, name: str) -> bytes:
         raise
 
 
+def parse_themes(raw: bytes, smallest: int, largest: int) -> dict[str, list[str]]:
+    """테마 이름 → 종목코드. 너무 넓은 업종이나 상장 연도 묶음은 짝을 찾는 데 맞지 않아 뺀다."""
+    themes: dict[str, list[str]] = {}
+    for line in raw.decode("cp949", "replace").splitlines():
+        if len(line) > 13:
+            themes.setdefault(line[3:-10].strip(), []).append(line[-10:].strip())
+    return {name: codes for name, codes in themes.items() if smallest <= len(codes) <= largest and "신규 상장" not in name}
+
+
+async def load_themes(cache: Path, smallest: int, largest: int) -> dict[str, list[str]]:
+    cache.mkdir(parents=True, exist_ok=True)
+    async with httpx.AsyncClient() as client:
+        return parse_themes(await _load(client, cache, "theme_code"), smallest, largest)
+
+
 async def load_stocks(cache: Path) -> dict[str, Stock]:
     cache.mkdir(parents=True, exist_ok=True)
     async with httpx.AsyncClient() as client:

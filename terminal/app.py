@@ -219,6 +219,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
     def backtest(_: Member) -> dict[str, Any]:
         return store.backtest_view()
 
+    @app.get("/api/leaders")
+    async def leaders(_: Member) -> dict[str, Any]:
+        return await store.leaders_view()
+
     @app.get("/api/value")
     def value(_: Member, market: Market = "ALL") -> dict[str, Any]:
         return store.value_table(market)

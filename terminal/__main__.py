@@ -89,8 +89,9 @@ def main() -> int:
     parser.add_argument("username", nargs="?")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    for noisy in ("httpx", "yfinance", "peewee"):
+    for noisy in ("httpx", "peewee"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # 종목 하나가 비어도 오류를 찍는다. 전체 실패는 store가 기록한다
     settings = load_settings()
     if args.command == "check-kis":
         settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

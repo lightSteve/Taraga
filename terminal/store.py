@@ -8,15 +8,17 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import analytics, backtest, dca, indicators, value
+import pandas as pd
+
+from . import analytics, backtest, dca, indicators, leaders, value
 from .config import Settings
 from .db import Database
-from .master import Stock, load_stocks
+from .master import Stock, load_stocks, load_themes
 from .providers import MARKETS, Provider, ProviderError, Row
 from .providers.demo import DemoProvider
 from .providers.fundamentals import fetch_fundamentals, fetch_monthly
 from .providers.kis import KisProvider, previous_day
-from .providers.yahoo import YahooProvider, fetch_global
+from .providers.yahoo import PANEL_DAYS, YahooProvider, fetch_global, fetch_panel
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,10 @@ VALUE_FAIL_WAIT = 300  # 화면에서 부른 조회가 실패하면 이 시간 �
 VALUE_WORKERS = 2
 VALUE_GIVE_UP = 8  # 연속 실패가 이만큼이면 이번 회차를 멈춘다
 MAX_COMPARE = 5
+LEADERS_INTERVAL = 1800
+LEADERS_VERSION = 1
+LEADERS_TTL = 30
+FLOW_STEP = 20  # 수급이 모인 종목이 이만큼 늘면 다시 검증한다
 MAX_MONTHLY = 100
 
 
@@ -87,6 +93,10 @@ class Store:
         self._value_errors: dict[str, tuple[float, str]] = {}
         self._group_shares: dict[str, float] = {}
         self._monthly: dict[str, tuple[str, tuple[list[str], dict[str, list[float | None]]]]] = {}
+        self.themes: dict[str, list[str]] = {}
+        self.leaders: Row | None = None
+        self._panel: leaders.Panel | None = None
+        self._leaders_live: tuple[float, Row] | None = None
         self.status: dict[str, Row] = {}
         self._trading: dict[str, bool] = {}
         self._synced: dict[str, datetime] = {}
@@ -104,6 +114,7 @@ class Store:
             ("global", self.refresh_global, lambda: GLOBAL_INTERVAL),
             ("backtest", self.refresh_backtest, lambda: BACKTEST_INTERVAL),
             ("value", self.refresh_value, lambda: VALUE_INTERVAL),
+            ("leaders", self.refresh_leaders, lambda: LEADERS_INTERVAL),
         ]
         if self.provider.name == "kis":
             jobs.append(("scan", self.refresh_scan, lambda: self._pace(SCAN_INTERVAL)))
@@ -375,6 +386,90 @@ class Store:
             return {"result": None}
         codes = {c for row in self.backtest["rows"] for c in row["now"]}
         return {"result": self.backtest, "names": {c: self.stocks[c].name for c in codes if c in self.stocks}}
+
+    # ── 주도주 기법 ──
+    def _flow_frames(self, panel: leaders.Panel) -> tuple[pd.DataFrame, pd.DataFrame] | tuple[None, None]:
+        rows = self.db.rows("SELECT code, d, f, i FROM stock_daily WHERE f IS NOT NULL AND i IS NOT NULL AND d>=?", (str(panel.c.index[0]),))
+        if not rows:
+            return None, None
+        wide = pd.DataFrame(rows).pivot(index="d", columns="code")
+        foreign, inst = (wide[k].reindex(index=panel.c.index, columns=panel.c.columns).astype(float) for k in ("f", "i"))
+        return foreign, inst
+
+    async def refresh_leaders(self) -> None:
+        """전 종목 일봉은 거래일마다 한 번 받고, 수급이 더 모이면 검증만 다시 한다."""
+        key, path = f"leaders:{self.provider.name}", self.settings.data_dir / f"panel-{self.provider.name}.npz"
+        end = self._price_day()
+        self.themes = await load_themes(self.settings.data_dir / "master", *leaders.THEME_SIZE)
+        saved = self.db.get_json(key)
+        if saved and saved["version"] == LEADERS_VERSION:
+            self.leaders = saved["result"]
+        if self._panel is None:
+            self._panel = await asyncio.to_thread(leaders.Panel.load, path)
+        fresh = not saved or saved["version"] != LEADERS_VERSION
+        if self._panel is None or not saved or saved["end"] != end:
+            stocks = [s for s in self.stocks.values() if s.code.endswith("0")]
+            start = (datetime.strptime(end, "%Y%m%d") - timedelta(days=PANEL_DAYS)).strftime("%Y-%m-%d")
+            frames = self.provider.panel(stocks) if isinstance(self.provider, DemoProvider) else await fetch_panel(stocks, start)
+            self._panel = await asyncio.to_thread(leaders.make_panel, {k: f[f.index <= end] for k, f in frames.items()})
+            await asyncio.to_thread(self._panel.save, path)
+            fresh = True
+        panel = self._panel
+        foreign, inst = await asyncio.to_thread(self._flow_frames, panel)
+        covered = 0 if foreign is None else int(foreign.notna().any().sum())
+        if not fresh and covered < saved["covered"] + FLOW_STEP:
+            return
+        result = await asyncio.to_thread(leaders.evaluate, panel, self.themes, foreign, inst)
+        self.leaders, self._leaders_live = result, None
+        self.db.put_json(key, {"version": LEADERS_VERSION, "end": end, "covered": covered, "result": result})
+
+    def _price_day(self) -> str:
+        """종가가 확정된 마지막 평일."""
+        day = self.clock()
+        if day.strftime("%H%M") < "1600":
+            day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        return day.strftime("%Y%m%d")
+
+    def _live_panel(self, panel: leaders.Panel) -> leaders.Panel:
+        """한국투자증권으로 전 종목 시세를 받고 있으면 오늘 봉을 붙인다."""
+        now = self.clock()
+        today = now.strftime("%Y%m%d")
+        if self.provider.name != "kis" or now.weekday() >= 5 or now.hour < 9 or self.trading_today() is False or panel.end >= today:
+            return panel
+        opened = now.replace(hour=9, minute=0, second=0, microsecond=0).timestamp()
+        bars = {c: {"o": q["open"], "h": q["high"], "l": q["low"], "c": q["price"], "v": q["value"] / q["price"]}
+                for c, q in self.quotes.items() if q["at"] >= opened and q["volume"] and q["open"] and c in panel.c.columns}
+        return panel.with_day(today, bars) if len(bars) > panel.c.shape[1] * 0.5 else panel
+
+    async def leaders_view(self) -> Row:
+        if self._panel is None or self.leaders is None:
+            return {"result": None}
+        async with self._locks.setdefault("leaders", asyncio.Lock()):
+            if self._leaders_live is None or time.time() - self._leaders_live[0] > LEADERS_TTL:
+                panel = self._panel.tail(leaders.LIVE_DAYS)
+
+                def compute() -> Row:
+                    current = self._live_panel(panel)
+                    return leaders.today(current, self.themes, *self._flow_frames(current))
+
+                self._leaders_live = (time.time(), await asyncio.to_thread(compute))
+        live = self._leaders_live[1]
+        names = {c for t in live["themes"] for c in t["top"]} | {p["leader"] for rows in live["picks"].values() for p in rows if p["leader"]}
+        picks = {k: [{**self._panel_brief(p["code"], live["day"]), **p} for p in rows if p["code"] in self.stocks] for k, rows in live["picks"].items()}
+        return {"result": self.leaders, "live": {**live, "picks": picks}, "names": {c: self.stocks[c].name for c in names if c in self.stocks},
+                "partial": live["day"] == self.clock().strftime("%Y%m%d") and self.live(),
+                "techniques": leaders.TECHNIQUES, "exits": leaders.EXITS, "moods": leaders.MOOD_LABELS}
+
+    def _panel_brief(self, code: str, day: str) -> Row:
+        """시세를 따로 받지 않는 종목은 일봉의 값으로 채운다."""
+        brief, panel = self.brief(code), self._panel
+        if brief["price"] is not None or panel is None or panel.end != day:
+            return brief
+        closes = panel.c[code].dropna()
+        return {**brief, "price": float(closes.iloc[-1]), "pct": float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100,
+                "value": float(closes.iloc[-1] * panel.v[code].iloc[-1])}
 
     # ── 재무제표와 저평가 점수 ──
     def _needs_fundamentals(self, code: str) -> bool:
