@@ -8,6 +8,7 @@ from ..master import Stock
 from . import Row
 
 DAYS = 130
+LONG_DAYS = 330
 
 
 class DemoProvider:
@@ -20,18 +21,18 @@ class DemoProvider:
     async def trades_on(self, day: str) -> bool | None:
         return None
 
-    def _days(self) -> list[str]:
+    def _days(self, count: int = DAYS) -> list[str]:
         day, days = datetime.now(), []
-        while len(days) < DAYS:
+        while len(days) < count:
             day -= timedelta(days=1)
             if day.weekday() < 5:
                 days.append(day.strftime("%Y%m%d"))
         return days[::-1]
 
-    def _walk(self, seed: str, price: float, turnover: float) -> list[Row]:
+    def _walk(self, seed: str, price: float, turnover: float, count: int = DAYS) -> list[Row]:
         rng, rows = random.Random(seed), []
         bias = rng.gauss(0, 0.05)
-        for d in self._days():
+        for d in self._days(count):
             f, i = rng.gauss(bias, 0.12), rng.gauss(-bias / 3, 0.09)
             prev = price
             price = max(500.0, prev * (1 + 0.06 * (f + i) + rng.gauss(0, 0.014)))
@@ -68,6 +69,10 @@ class DemoProvider:
 
     async def stock_daily(self, stock: Stock, end: str) -> list[Row]:
         return self._walk(stock.code, 20000 + int(stock.code[:5], 36) % 200000, max(stock.cap * 0.004, 1e9))
+
+    async def long_history(self, stocks: list[Stock]) -> tuple[dict[str, list[Row]], dict[str, float]]:
+        history = {s.code: self._walk(s.code, 50000, max(s.cap * 0.004, 2e9), LONG_DAYS) for s in stocks}
+        return history, {r["d"]: r["o"] for r in self._walk("KOSPI", 4000, 9e12, LONG_DAYS)}
 
     async def estimate(self, stock: Stock) -> list[Row]:
         return [{"t": t, "f": 1000.0 * n, "i": -400.0 * n} for n, t in enumerate(("09:30", "10:00", "11:20"), 1)]

@@ -29,6 +29,7 @@ class FakeProvider:
     def __init__(self):
         self.daily_calls = []
         self.trading = True
+        self.long_calls = 0
 
     async def trades_on(self, day):
         return self.trading
@@ -47,6 +48,11 @@ class FakeProvider:
     async def stock_daily(self, stock, end):
         self.daily_calls.append((stock.code, end))
         return [r for r in make_rows(foreign=0.1 if stock.code != "000030" else -0.2) if r["d"] <= end][-30:]
+
+    async def long_history(self, stocks):
+        self.long_calls += 1
+        rows = make_rows(250)
+        return {s.code: rows for s in stocks}, {r["d"]: r["c"] for r in rows}
 
     async def estimate(self, stock):
         return []

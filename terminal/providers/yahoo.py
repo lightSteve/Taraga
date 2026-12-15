@@ -51,6 +51,15 @@ def last_change(rows: list[Row]) -> tuple[float, float]:
     return now - prev, (now / prev - 1) * 100
 
 
+async def fetch_long_history(stocks: list[Stock]) -> tuple[dict[str, list[Row]], dict[str, float]]:
+    symbols = {s.yahoo: s.code for s in stocks}
+    data = await asyncio.to_thread(_download, [*symbols, INDEX_SYMBOL["KOSPI"]], "2y")
+    history = {code: rows for symbol, code in symbols.items() if (rows := frame_rows(data, symbol))}
+    if len(history) < len(stocks) * 0.8:
+        raise ProviderError(f"과거 시세를 {len(stocks)}개 중 {len(history)}개만 받았습니다.")
+    return history, {r["d"]: r["o"] for r in frame_rows(data, INDEX_SYMBOL["KOSPI"])}
+
+
 class YahooProvider:
     name = "yahoo"
     label = "야후 파이낸스 (지연 시세)"
@@ -95,6 +104,9 @@ class YahooProvider:
             rows = frame_rows(await asyncio.to_thread(_download, [stock.yahoo], "6mo"), stock.yahoo)
             self.history = {**self.history, stock.code: rows}
         return self.history[stock.code]
+
+    async def long_history(self, stocks: list[Stock]) -> tuple[dict[str, list[Row]], dict[str, float]]:
+        return await fetch_long_history(stocks)
 
     async def estimate(self, stock: Stock) -> list[Row]:
         return []

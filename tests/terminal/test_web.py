@@ -155,7 +155,7 @@ def test_password_hash_is_salted():
 
 
 def test_data_routes_answer(admin):
-    for path in ("overview", "flows", "heatmap", "scores", "global", "stock/000010", "search?q=전자", "meta"):
+    for path in ("overview", "flows", "heatmap", "scores", "backtest", "global", "stock/000010", "search?q=전자", "meta"):
         res = admin.get(f"/api/{path}")
         assert res.status_code == 200, path
         assert "default-src 'none'" in res.headers["content-security-policy"]

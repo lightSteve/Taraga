@@ -4,13 +4,14 @@ import * as flows from './views/flows.js';
 import * as heatmap from './views/heatmap.js';
 import * as scores from './views/scores.js';
 import * as stock from './views/stock.js';
+import * as backtest from './views/backtest.js';
 import * as watch from './views/watch.js';
 import * as world from './views/world.js';
 import * as account from './views/account.js';
 
-const VIEWS = { market, flows, heatmap, scores, watch, world, stock, account };
-const NAV = { market: '시장', flows: '수급 순위', heatmap: '히트맵', scores: '스코어', watch: '관심종목', world: '해외' };
-const JOBS = { master: '종목 목록', quotes: '시세', market: '지수·시장 수급', daily: '일별 수급', global: '해외 시세', scan: '전 종목 시세' };
+const VIEWS = { market, flows, heatmap, scores, backtest, watch, world, stock, account };
+const NAV = { market: '시장', flows: '수급 순위', heatmap: '히트맵', scores: '스코어', backtest: '백테스트', watch: '관심종목', world: '해외' };
+const JOBS = { master: '종목 목록', quotes: '시세', market: '지수·시장 수급', daily: '일별 수급', global: '해외 시세', backtest: '백테스트', scan: '전 종목 시세' };
 const REFRESH = 15000;
 const app = document.getElementById('app');
 let user = null; let meta = null; let pending = null; let shell = null;

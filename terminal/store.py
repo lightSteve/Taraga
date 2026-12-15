@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import analytics
+from . import analytics, backtest
 from .config import Settings
 from .db import Database
 from .master import Stock, load_stocks
@@ -33,6 +33,12 @@ STALE_AFTER = 360
 FINAL_AT = "1830"
 ESTIMATE_TTL = 300
 MAX_ONDEMAND = 60
+BACKTEST_INTERVAL = 1800
+BACKTEST_VERSION = 1
+BACKTEST_CANDIDATES = {"KOSPI": 200, "KOSDAQ": 100}
+FLOW_LOOKBACK_DAYS = 420
+MAX_DEEP_PAGES = 16
+DEEP_WORKERS = 2
 
 
 def make_provider(settings: Settings) -> Provider:
@@ -67,6 +73,7 @@ class Store:
         self.scores: dict[str, Row] = {}
         self.validation: Row | None = None
         self.global_groups: list[Row] = []
+        self.backtest: Row | None = None
         self.status: dict[str, Row] = {}
         self._trading: dict[str, bool] = {}
         self._synced: dict[str, datetime] = {}
@@ -82,6 +89,7 @@ class Store:
             ("quotes", self.refresh_quotes, lambda: self._pace(self.provider.quote_interval)),
             ("daily", self.refresh_daily, lambda: DAILY_INTERVAL),
             ("global", self.refresh_global, lambda: GLOBAL_INTERVAL),
+            ("backtest", self.refresh_backtest, lambda: BACKTEST_INTERVAL),
         ]
         if self.provider.name == "kis":
             jobs.append(("scan", self.refresh_scan, lambda: self._pace(SCAN_INTERVAL)))
@@ -270,6 +278,88 @@ class Store:
                 break
             cursor = previous_day(oldest)
         return [found[d] for d in sorted(found)]
+
+    # ── 백테스트 (거래일마다 한 번) ──
+    def _candidates(self) -> list[Stock]:
+        """과거 시점의 상위 종목을 되살릴 수 있게 실제 대상보다 넓게 잡는다."""
+        commons = [s for s in self.stocks.values() if s.code.endswith("0")]
+        return [s for m, n in BACKTEST_CANDIDATES.items() for s in [c for c in commons if c.market == m][:n]]
+
+    def _backtest_day(self) -> str:
+        """가격과 수급이 모두 확정된 마지막 평일."""
+        day = self.clock()
+        if not self.provider.has_flows and day.hour * 100 + day.minute >= 1550 or day.strftime("%H%M") >= FINAL_AT:
+            day += timedelta(days=1)
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        return day.strftime("%Y%m%d")
+
+    async def refresh_backtest(self) -> None:
+        end, key = self._backtest_day(), f"backtest:{self.provider.name}"
+        saved = self.db.get_json(key)
+        if saved and saved["version"] == BACKTEST_VERSION:
+            self.backtest = saved["result"]
+            if saved["end"] == end:
+                return
+        stocks = self._candidates()
+        history, index = await self.provider.long_history(stocks)
+        history = {c: [r for r in rows if r["d"] <= end] for c, rows in history.items()}
+        flows = await self._deep_flows(stocks, history, end) if self.provider.has_flows else {}
+        caps = {s.code: s.cap for s in stocks}
+
+        def compute() -> Row | None:
+            return backtest.run(backtest.build_panel({c: r for c, r in history.items() if r}, caps, flows), index)
+
+        result = await asyncio.to_thread(compute)
+        if result is None:
+            raise ProviderError("백테스트에 필요한 과거 자료가 부족합니다.")
+        self.backtest = result
+        self.db.put_json(key, {"version": BACKTEST_VERSION, "end": end, "result": result})
+
+    async def _deep_flows(self, stocks: list[Stock], history: dict[str, list[Row]], end: str) -> dict[str, list[Row]]:
+        if self.provider.name == "demo":
+            return history
+        oldest = (datetime.strptime(end, "%Y%m%d") - timedelta(days=FLOW_LOOKBACK_DAYS)).strftime("%Y%m%d")
+        gate, errors = asyncio.Semaphore(DEEP_WORKERS), []
+
+        async def fill(stock: Stock) -> None:
+            async with gate:
+                try:
+                    await self.sync_stock(stock, end)
+                    await self._fill_back(stock, oldest)
+                except ProviderError as exc:
+                    errors.append(str(exc))
+
+        await asyncio.gather(*(fill(s) for s in stocks))
+        if len(errors) > len(stocks) * 0.2:
+            raise ProviderError(f"과거 수급을 {len(errors)}개 종목에서 받지 못했습니다: {errors[0]}")
+        return {s.code: self.db.rows("SELECT d, val, f, i FROM stock_daily WHERE code=? AND d<=? ORDER BY d", (s.code, end))
+                for s in stocks}
+
+    async def _fill_back(self, stock: Stock, oldest: str) -> None:
+        """저장된 가장 이른 날짜부터 과거로 채운다. 끝까지 받은 종목은 다시 묻지 않는다."""
+        key = f"deep:{stock.code}"
+        done = self.db.get_json(key)
+        if done and done <= oldest:
+            return
+        row = self.db.one("SELECT MIN(d) AS d FROM stock_daily WHERE code=? AND f IS NOT NULL", (stock.code,))
+        cursor = row["d"] if row and row["d"] else None
+        for _ in range(MAX_DEEP_PAGES):
+            if cursor is None or cursor <= oldest:
+                break
+            page = [r for r in await self.provider.stock_daily(stock, previous_day(cursor)) if r["d"] < cursor]
+            if not page:
+                break  # 상장일에 닿았다
+            self.db.save_stock_daily(stock.code, page)
+            cursor = page[0]["d"]
+        self.db.put_json(key, oldest)
+
+    def backtest_view(self) -> Row:
+        if self.backtest is None:
+            return {"result": None}
+        codes = {c for row in self.backtest["rows"] for c in row["now"]}
+        return {"result": self.backtest, "names": {c: self.stocks[c].name for c in codes if c in self.stocks}}
 
     def _load_history(self, codes: list[str]) -> None:
         self.history = {**self.history, **{c: rows for c in codes if (rows := self._stock_rows(c))}}

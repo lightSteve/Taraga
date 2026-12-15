@@ -1,5 +1,6 @@
 """SQLite 저장소. 별도 DB 서버 없이 파일 하나로 동작한다."""
 
+import json
 import os
 import sqlite3
 import threading
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS stock_daily (
     f REAL, i REAL, p REAL, pension REAL,
     PRIMARY KEY (code, d)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS market_daily (
     market TEXT NOT NULL, d TEXT NOT NULL, c REAL NOT NULL,
     f REAL, i REAL, p REAL,
@@ -106,6 +108,13 @@ class Database:
 
     def save_intraday(self, row: dict[str, Any]) -> None:
         self._upsert("market_intraday", INTRADAY_COLS, [row])
+
+    def get_json(self, key: str) -> Any:
+        row = self.one("SELECT value FROM kv WHERE key=?", (key,))
+        return json.loads(row["value"]) if row else None
+
+    def put_json(self, key: str, value: Any) -> None:
+        self.run("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(value, ensure_ascii=False, allow_nan=False)))
 
     def close(self) -> None:
         with self._lock:

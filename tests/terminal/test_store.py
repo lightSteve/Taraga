@@ -152,3 +152,35 @@ async def test_same_day_flows_are_refetched_until_final(settings, db, stocks):
         now[0], before = at(hour, 0), len(store.provider.daily_calls)
         await store.sync_stock(stocks["000010"], today)
         assert (len(store.provider.daily_calls) > before) is expected
+
+
+async def test_backtest_runs_once_per_day_and_survives_restart(store, monkeypatch):
+    seen = []
+    monkeypatch.setattr("terminal.store.backtest.run", lambda panel, index: seen.append(panel.days[-1]) or {"rows": [{"now": ["000010", "zzz"]}]})
+    await store.refresh_backtest()
+    await store.refresh_backtest()
+    assert len(seen) == 1
+    assert seen[0] <= "20261214"
+    assert store.backtest_view()["names"] == {"000010": "가나전자"}
+    again = Store(store.settings, store.db, FakeProvider(), store.clock)
+    again.stocks = store.stocks
+    await again.refresh_backtest()
+    assert again.backtest and again.provider.long_calls == 0
+
+
+async def test_past_flows_are_filled_once(store, db):
+    stock = store.stocks["000010"]
+    db.run("DELETE FROM stock_daily WHERE code='000010' AND d < '20260301'")
+    await store._fill_back(stock, "20260101")
+    assert db.one("SELECT MIN(d) AS d FROM stock_daily WHERE code='000010'")["d"] == "20260101"
+    calls = len(store.provider.daily_calls)
+    await store._fill_back(stock, "20260101")
+    assert len(store.provider.daily_calls) == calls
+
+
+@pytest.mark.parametrize(("now", "flows", "day"), [((10, 0), True, "20261214"), ((16, 0), True, "20261214"), ((19, 0), True, "20261215"),
+                                                   ((16, 0), False, "20261215"), ((10, 0, 14), True, "20261211")])
+def test_backtest_uses_only_settled_weekdays(settings, db, now, flows, day):
+    provider = FakeProvider()
+    provider.has_flows = flows
+    assert Store(settings, db, provider, lambda: at(*now))._backtest_day() == day

@@ -109,6 +109,23 @@ export function priceLine(rows, { height = 150, label, digits = 2, name = (r) =>
   });
 }
 
+// 이름이 붙은 여러 선. series: [{ name, values, color, dash }]
+export function compareLines(labels, series, { height = 280, label, format = (v) => v } = {}) {
+  const [lo, hi] = extent(series.flatMap((line) => line.values));
+  return h('div', {}, h('div', { class: 'legend' }, series.map((line) => h('span', {}, s('svg', { class: 'key', viewBox: '0 0 18 4', 'aria-hidden': 'true' }, s('line', { x1: 0, x2: 18, y1: 2, y2: 2, stroke: line.color, 'stroke-width': 3, 'stroke-dasharray': line.dash })), line.name))),
+    frame({
+      height, label, count: labels.length,
+      draw(svg, plot, x) {
+        const y = scale(lo, hi, plot);
+        axes(svg, plot, y, ticks(lo, hi), format, labels, x);
+        for (const line of [...series].reverse()) {
+          svg.append(s('path', { d: path(line.values.map((v, n) => [x(n), y(v)])), fill: 'none', stroke: line.color, 'stroke-width': 2, 'stroke-dasharray': line.dash, 'stroke-linejoin': 'round' }));
+        }
+      },
+      tip: (n) => [h('div', { class: 'muted' }, labels[n]), ...series.map((line) => tipRow(line.name, format(line.values[n])))],
+    }));
+}
+
 export function candles(rows, { height = 320, label } = {}) {
   const average = (n, size) => (n + 1 < size ? null : rows.slice(n + 1 - size, n + 1).reduce((a, r) => a + r.c, 0) / size);
   const ma = rows.map((_, n) => average(n, 20));

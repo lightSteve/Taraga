@@ -215,6 +215,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
     def scores(_: Member, market: Market = "ALL") -> dict[str, Any]:
         return store.score_table(market)
 
+    @app.get("/api/backtest")
+    def backtest(_: Member) -> dict[str, Any]:
+        return store.backtest_view()
+
     @app.get("/api/global")
     def world(_: Member) -> dict[str, Any]:
         return {"groups": store.global_groups}

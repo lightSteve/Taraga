@@ -13,6 +13,7 @@ import httpx
 
 from ..master import Stock
 from . import ProviderError, Row
+from .yahoo import fetch_long_history
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,10 @@ class KisProvider:
                 "l": num(r.get("stck_lwpr")), "c": close, "vol": volume, "val": (volume or 0) * close, **flows,
             })
         return sorted(rows, key=lambda r: r["d"])
+
+    async def long_history(self, stocks: list[Stock]) -> tuple[dict[str, list[Row]], dict[str, float]]:
+        """KIS 일별 시세는 수정주가가 아니어서, 긴 기간의 가격은 야후의 분할 반영 주가를 쓴다."""
+        return await fetch_long_history(stocks)
 
     async def estimate(self, stock: Stock) -> list[Row]:
         """장중 외국인·기관 가집계 수량. 하루 몇 차례만 갱신되는 추정치다."""
