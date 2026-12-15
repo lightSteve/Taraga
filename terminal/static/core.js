@@ -27,6 +27,11 @@ export class ApiError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 
+const FALLBACK = {
+  404: '실행 중인 서버에 없는 기능입니다. 업데이트했다면 터미널에서 Ctrl+C로 끄고 start.command를 다시 실행해주세요.',
+  422: '입력값을 확인해주세요.',
+};
+
 export async function api(path, { method = 'GET', body, signal } = {}) {
   const headers = { 'X-Taraga': '1' };
   if (body) headers['Content-Type'] = 'application/json';
@@ -38,7 +43,7 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     throw new ApiError('서버에 연결할 수 없습니다. 실행 중인 터미널 창이 닫히지 않았는지 확인해주세요.', 0);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error ?? '입력값을 확인해주세요.', res.status);
+  if (!res.ok) throw new ApiError(data.error ?? FALLBACK[res.status] ?? '서버에서 오류가 났습니다. 터미널 창의 기록을 확인해주세요.', res.status);
   return data;
 }
 
