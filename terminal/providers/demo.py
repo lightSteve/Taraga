@@ -18,7 +18,7 @@ class DemoProvider:
     quote_interval = 15
     universe = {"KOSPI": 150, "KOSDAQ": 100}
 
-    async def trades_on(self, day: str) -> bool | None:
+    async def trades_on(self, day: str, now: str) -> bool | None:
         return None
 
     def _days(self, count: int = DAYS) -> list[str]:

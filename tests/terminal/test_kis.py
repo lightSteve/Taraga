@@ -6,7 +6,7 @@ import pytest
 
 from terminal.master import Stock
 from terminal.providers import ProviderError
-from terminal.providers.kis import KisProvider, net_value, signed_change
+from terminal.providers.kis import KisProvider, RateLimiter, net_value, signed_change
 
 SAMSUNG = Stock("005930", "삼성전자", "KOSPI", "전기·전자", 1e15)
 INVESTOR = {"frgn_ntby_tr_pbmn": "-2153500", "orgn_ntby_tr_pbmn": "14200", "prsn_ntby_tr_pbmn": "1509000",
@@ -101,6 +101,27 @@ async def test_holiday_lookup_and_unsettled_rows(tmp_path):
     zero = {"stck_bsop_date": "20261215", "stck_clpr": "1000", "acml_vol": "5", "frgn_ntby_qty": "0", "orgn_ntby_qty": "0", "prsn_ntby_qty": "0"}
     _, kis = provider(tmp_path, {"chk-holiday": {"output": [{"bass_dt": "20261225", "opnd_yn": "N"}]},
                                  "investor-trade-by-stock-daily": {"output2": [zero]}})
-    assert await kis.trades_on("20261225") is False
-    assert await kis.trades_on("20261228") is None
+    assert await kis.trades_on("20261225", "1000") is False
+    assert await kis.trades_on("20261228", "1000") is None
     assert await kis.stock_daily(SAMSUNG, "20261215") == []
+
+
+async def test_paper_key_judges_holidays_from_todays_bar(tmp_path):
+    refused = {"rt_cd": "1", "msg_cd": "X", "msg1": "실전투자 도메인은 모의투자 앱키로 호출하실 수 없습니다."}
+    bars = {"output": [{"stck_bsop_date": "20261224", "acml_vol": "10"}]}
+    server, kis = provider(tmp_path, {"chk-holiday": refused, "inquire-daily-price": bars})
+    assert await kis.trades_on("20261224", "0910") is True
+    assert await kis.trades_on("20261225", "0850") is None
+    assert await kis.trades_on("20261225", "0910") is None
+    assert await kis.trades_on("20261225", "0931") is False
+    assert [c[0] for c in server.calls].count("chk-holiday") == 1
+
+
+def test_limiter_slows_once_per_burst_and_recovers():
+    limit = RateLimiter(5)
+    for _ in range(10):
+        limit.slow_down()
+    assert limit._gap == pytest.approx(0.3)
+    for _ in range(200):
+        limit.recover()
+    assert limit._gap == pytest.approx(0.2)

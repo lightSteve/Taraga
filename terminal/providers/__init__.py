@@ -21,7 +21,7 @@ class Provider(Protocol):
     quote_interval: int
     universe: dict[str, int]
 
-    async def trades_on(self, day: str) -> bool | None:
+    async def trades_on(self, day: str, now: str) -> bool | None:
         """그날 장이 서는지. 알 수 없으면 None."""
         ...
 

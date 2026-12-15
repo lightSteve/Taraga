@@ -208,7 +208,7 @@ class Store:
 
     async def _ask_trading(self, day: str) -> bool | None:
         try:
-            return await self.provider.trades_on(day)
+            return await self.provider.trades_on(day, self.clock().strftime("%H%M"))
         except ProviderError as exc:
             logger.warning("휴장일 확인 실패, 평일 기준으로 판단: %s", exc)
             return None

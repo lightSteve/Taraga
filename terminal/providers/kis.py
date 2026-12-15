@@ -28,6 +28,9 @@ TOKEN_RETRY = 65  # 토큰은 1분에 한 번만 발급된다
 RATE_LIMITED = "EGW00201"
 TOKEN_EXPIRED = {"EGW00121", "EGW00123"}
 MAX_ATTEMPTS = 4
+MAX_LIMITED = 8
+PAPER_ONLY = "모의투자"  # 모의투자 앱 키로 부를 수 없는 조회의 오류 문구
+BAR_READY_AT = "0930"  # 이 시각까지 당일 봉이 없으면 휴장일로 본다
 INSTITUTIONS = {
     "pension": "fund", "trust": "ivtr", "private": "pe_fund", "securities": "scrt", "insurance": "insu", "bank": "bank",
 }
@@ -61,17 +64,32 @@ def net_value(amount_million: float | None, qty: float | None, close: float) -> 
 
 
 class RateLimiter:
-    """호출 간격을 고르게 벌려 초당 한도를 지킨다."""
+    """호출 간격을 고르게 벌린다. 한도 초과가 나면 전체 간격을 늘리고, 성공이 이어지면 서서히 되돌린다."""
+
+    SLOWEST = 2.0
+    PAUSE = 1.0
 
     def __init__(self, per_second: float) -> None:
-        self._gap = 1 / per_second
+        self._base = self._gap = 1 / per_second
         self._next = 0.0
+        self._slowed_at = 0.0
 
     async def wait(self) -> None:
         now = time.monotonic()
         slot = max(now, self._next)
         self._next = slot + self._gap
         await asyncio.sleep(slot - now)
+
+    def slow_down(self) -> None:
+        now = time.monotonic()
+        if now - self._slowed_at < self.PAUSE:  # 이미 나간 호출들이 함께 실패한 것은 한 번으로 센다
+            return
+        self._slowed_at = now
+        self._gap = max(self._base, min(self._gap * 1.5, self.SLOWEST))
+        self._next = max(self._next, now + self.PAUSE)
+
+    def recover(self) -> None:
+        self._gap = max(self._base, self._gap * 0.995)
 
 
 class KisProvider:
@@ -90,6 +108,7 @@ class KisProvider:
         self._last_issue = 0.0
         self._lock = asyncio.Lock()
         self._limit = RateLimiter(rps)
+        self._holiday_api = True
         self._client = httpx.AsyncClient(base_url=BASE_URL, timeout=10, transport=transport)
 
     # ── 인증 ──
@@ -132,8 +151,8 @@ class KisProvider:
 
     # ── 공통 호출 ──
     async def _get(self, path: str, tr_id: str, params: dict[str, str]) -> dict[str, Any]:
-        error = ""
-        for attempt in range(MAX_ATTEMPTS):
+        error, attempt, limited = "", 0, 0
+        while attempt < MAX_ATTEMPTS and limited < MAX_LIMITED:
             token = await self._get_token()
             await self._limit.wait()
             headers = {"authorization": f"Bearer {token}", "appkey": self._key, "appsecret": self._secret,
@@ -144,14 +163,18 @@ class KisProvider:
             except (httpx.HTTPError, ValueError) as exc:
                 error = type(exc).__name__
                 await asyncio.sleep(0.5 * 2**attempt)
+                attempt += 1
                 continue
             if data.get("rt_cd") == "0":
+                self._limit.recover()
                 return data
             code, error = data.get("msg_cd"), str(data.get("msg1", "")).strip()
             if code in TOKEN_EXPIRED:
                 self._expires = 0
+                attempt += 1
             elif code == RATE_LIMITED:
-                await asyncio.sleep(0.5 * 2**attempt)
+                limited += 1
+                self._limit.slow_down()
             else:
                 break
         raise ProviderError(f"KIS 조회 실패 [{path}]: {error}")
@@ -186,9 +209,29 @@ class KisProvider:
             }
         return quotes
 
-    async def trades_on(self, day: str) -> bool | None:
-        data = await self._get("chk-holiday", "CTCA0903R", {"BASS_DT": day, "CTX_AREA_FK": "", "CTX_AREA_NK": ""})
-        return next((r.get("opnd_yn") == "Y" for r in data.get("output") or [] if r.get("bass_dt") == day), None)
+    async def trades_on(self, day: str, now: str) -> bool | None:
+        """오늘(day)이 거래일인지. now는 현재 시각(HHMM)이며, 아직 알 수 없으면 None."""
+        if self._holiday_api:
+            try:
+                data = await self._get("chk-holiday", "CTCA0903R", {"BASS_DT": day, "CTX_AREA_FK": "", "CTX_AREA_NK": ""})
+            except ProviderError as exc:
+                if PAPER_ONLY not in str(exc):
+                    raise
+                self._holiday_api = False
+                logger.info("모의투자 앱 키라서 휴장일은 삼성전자 당일 봉으로 판단합니다.")
+            else:
+                return next((r.get("opnd_yn") == "Y" for r in data.get("output") or [] if r.get("bass_dt") == day), None)
+        return await self._has_bar(day, now)
+
+    async def _has_bar(self, day: str, now: str) -> bool | None:
+        if now < "0900":
+            return None
+        data = await self._get("inquire-daily-price", "FHKST01010400", {
+            "FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": "005930", "FID_PERIOD_DIV_CODE": "D", "FID_ORG_ADJ_PRC": "1"})
+        days = {r.get("stck_bsop_date") for r in data.get("output") or [] if num(r.get("acml_vol"))}
+        if day in days:
+            return True
+        return False if days and now >= BAR_READY_AT else None
 
     async def market(self, market: str) -> Row:
         code, (group, sector) = INDEX_CODE[market], INVESTOR_CODE[market]

@@ -31,7 +31,7 @@ class FakeProvider:
         self.trading = True
         self.long_calls = 0
 
-    async def trades_on(self, day):
+    async def trades_on(self, day, now):
         return self.trading
 
     async def quotes(self, stocks):

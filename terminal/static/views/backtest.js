@@ -33,7 +33,7 @@ function verdict(r, label) {
 
 export async function render(signal, redraw) {
   const { result: r, names } = await api('/backtest', { signal });
-  if (!r) return [head('백테스트'), h('section', { class: 'panel' }, empty('지난 1년을 계산하는 중입니다. 보통 1분 안에 끝나고, 과거 수급을 처음 받을 때는 10분 넘게 걸릴 수 있습니다.'))];
+  if (!r) return [head('백테스트'), h('section', { class: 'panel' }, empty('지난 1년을 계산하는 중입니다. 보통 1분 안에 끝나고, 과거 수급을 처음 받을 때는 호출 한도에 따라 한 시간 안팎이 걸릴 수 있습니다.'))];
   const label = (combo) => combo.map((k) => r.techniques[k].name).join(' + ');
   const id = (row) => row.combo.join();
   const rows = r.rows.filter((x) => state.size === '0' || x.combo.length === Number(state.size)).sort(ORDER[state.sort]);

@@ -70,7 +70,7 @@ class YahooProvider:
     def __init__(self) -> None:
         self.history: dict[str, list[Row]] = {}
 
-    async def trades_on(self, day: str) -> bool | None:
+    async def trades_on(self, day: str, now: str) -> bool | None:
         rows = await self.market_daily("KOSPI", day)
         return True if rows and rows[-1]["d"] >= day else None  # 지연 시세라 오늘 봉이 없다고 휴장은 아니다
 
