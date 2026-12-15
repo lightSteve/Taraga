@@ -1,11 +1,14 @@
 import { api, h, won, price, pct, ratio, tone, panel, table, colored, segment, empty, day, streakText, INVESTORS } from '../core.js';
 import { candles, flowLines, legend } from '../charts.js';
+import { valuePanels, signalPanel, dcaPanel } from './valuation.js';
+import { add } from './compare.js';
 
 const RANGES = { 20: '1개월', 60: '3개월', 120: '6개월' };
 const state = { range: '60' };
 
 export async function render(signal, redraw, meta, code) {
   const d = await api(`/stock/${encodeURIComponent(code)}`, { signal });
+  const v = await api(`/stock/${code}/value`, { signal }).catch((err) => { if (err.name === 'AbortError' || err.status === 401) throw err; return { error: err.message }; });
   const rows = d.history.slice(-Number(state.range));
   const flowRows = rows.filter((r) => r.f !== null);
   const periods = Object.entries(d.flows?.periods ?? {});
@@ -17,7 +20,7 @@ export async function render(signal, redraw, meta, code) {
   const q = d.quote;
   return [
     h('div', { class: 'head' },
-      h('div', {}, h('h1', {}, d.name, [...(d.stale ? ['시세 지연'] : []), ...d.flags].map((f) => h('span', { class: 'flag' }, f))), h('p', { class: 'muted' }, `${d.code} · ${d.market === 'KOSPI' ? '코스피' : '코스닥'} · ${d.sector}`)), toggle),
+      h('div', {}, h('h1', {}, d.name, [...(d.stale ? ['시세 지연'] : []), ...d.flags].map((f) => h('span', { class: 'flag' }, f))), h('p', { class: 'muted' }, `${d.code} · ${d.market === 'KOSPI' ? '코스피' : '코스닥'} · ${d.sector}`)), h('div', { class: 'controls' }, h('button', { class: 'btn', type: 'button', onclick: () => { location.hash = `#/compare/${add(code).join()}`; } }, '비교에 담기'), toggle)),
     h('div', { class: 'grid side' },
       h('div', { class: 'stack' },
         h('section', { class: 'panel' },
@@ -28,7 +31,9 @@ export async function render(signal, redraw, meta, code) {
         flowRows.length > 0 && panel('일별 수급', '최근 20거래일', table('일별 수급', [
           ['날짜', (r) => day(r.d)], ['종가', (r) => price(r.c)], ['등락', (r) => { const n = d.history.indexOf(r); const p = d.history[n - 1]; const v = p ? (r.c / p.c - 1) * 100 : null; return colored(v, pct(v)); }],
           ...Object.entries(INVESTORS).map(([k, name]) => [name, (r) => colored(r[k], won(r[k]))]), ['연기금', (r) => won(r.pension), 'wide'], ['거래대금', (r) => won(r.val, false), 'wide'],
-        ], flowRows.slice(-20).reverse()))),
+        ], flowRows.slice(-20).reverse())),
+        valuePanels(v, d),
+        dcaPanel(code, d.name)),
       h('div', { class: 'stack' },
         d.lines.length > 0 && panel('수급 요약', null, h('ul', { class: 'lines' }, d.lines.map((x) => h('li', {}, x)))),
         !meta.has_flows && panel('수급 요약', null, empty('투자자별 수급은 한국투자증권 API 키를 연결하면 볼 수 있습니다.')),
@@ -38,6 +43,7 @@ export async function render(signal, redraw, meta, code) {
           h('p', { class: 'note' }, `외국인 ${streakText(d.flows.streak.f)}, 기관 ${streakText(d.flows.streak.i)}`)),
         d.drivers && panel('주가와 함께 움직인 수급', '최근 60거래일 상관계수', h('dl', { class: 'stats' }, Object.entries(d.drivers).map(([k, v]) => item(INVESTORS[k], v.toFixed(2)))),
           h('p', { class: 'note' }, '1에 가까울수록 그 투자자가 산 날 주가가 올랐다는 뜻입니다. 원인과 결과를 뜻하지는 않습니다.')),
+        signalPanel(v, meta),
         panel('시세', null, h('dl', { class: 'stats' }, item('시가총액', won(d.cap, false)), item('거래대금', won(d.value, false)), q && item('시가', price(q.open)), q && item('고가', price(q.high)), q && item('저가', price(q.low)),
           d.score && item('수급 스코어', d.score.score.toFixed(1)), d.flows?.periods['20'] && item('20일 주가', ratio(d.flows.periods['20'].ret)))))),
   ];

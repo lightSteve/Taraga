@@ -77,5 +77,21 @@ class DemoProvider:
     async def estimate(self, stock: Stock) -> list[Row]:
         return [{"t": t, "f": 1000.0 * n, "i": -400.0 * n} for n, t in enumerate(("09:30", "10:00", "11:20"), 1)]
 
+    def fundamentals(self, stock: Stock) -> Row:
+        rng = random.Random(stock.code + "fund")
+        revenue = max(stock.cap, 1e11) * rng.uniform(0.3, 2.5)
+        income, equity = revenue * rng.gauss(0.07, 0.06), max(stock.cap, 1e11) * rng.uniform(0.3, 1.6)
+        years = [{"y": str(datetime.now().year - n), "revenue": revenue * 0.93**n, "operating": income * 1.3 * 0.9**n,
+                  "income": income * 0.9**n} for n in (4, 3, 2, 1)]
+        return {"as_of": f"{datetime.now().year}0930", "income": income, "revenue": revenue, "equity": equity,
+                "total_equity": equity * 1.05, "liabilities": equity * rng.uniform(0.2, 2.2), "current_assets": equity * rng.uniform(0.4, 1.2),
+                "current_liabilities": equity * 0.5, "years": years}
+
+    def monthly(self, stock: Stock) -> tuple[list[str], dict[str, list[float | None]]]:
+        months = [f"{y}{m:02d}" for y in range(datetime.now().year - 10, datetime.now().year) for m in range(1, 13)]
+        walks = {name: self._walk(seed, 10000, 1e10, len(months)) for name, seed in
+                 ((stock.name, stock.code), ("코스피", "KOSPI"), ("S&P 500 (원화)", "SPX"))}
+        return months, {name: [r["c"] for r in rows] for name, rows in walks.items()}
+
     async def close(self) -> None:
         return None

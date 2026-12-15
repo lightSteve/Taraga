@@ -113,6 +113,11 @@ class Database:
         row = self.one("SELECT value FROM kv WHERE key=?", (key,))
         return json.loads(row["value"]) if row else None
 
+    def json_prefix(self, prefix: str) -> dict[str, Any]:
+        """prefix로 시작하는 키의 값을, prefix를 뗀 이름으로 돌려준다."""
+        found = self.rows("SELECT key, value FROM kv WHERE substr(key, 1, ?)=?", (len(prefix), prefix))
+        return {r["key"][len(prefix):]: json.loads(r["value"]) for r in found}
+
     def put_json(self, key: str, value: Any) -> None:
         self.run("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(value, ensure_ascii=False, allow_nan=False)))
 

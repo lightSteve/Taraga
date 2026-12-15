@@ -19,7 +19,7 @@ from .auth import SESSION_MAX, AuthError, AuthService, User
 from .config import Settings, load_settings
 from .db import Database
 from .providers import ProviderError
-from .store import Store
+from .store import MAX_COMPARE, Store
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +219,20 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
     def backtest(_: Member) -> dict[str, Any]:
         return store.backtest_view()
 
+    @app.get("/api/value")
+    def value(_: Member, market: Market = "ALL") -> dict[str, Any]:
+        return store.value_table(market)
+
+    @app.get("/api/compare")
+    async def compare(user: Member, codes: Annotated[str, Query(max_length=60)]) -> dict[str, Any]:
+        wanted = [c for c in dict.fromkeys(codes.split(",")) if c in store.stocks]  # 상장폐지된 코드가 저장돼 있어도 나머지는 보여준다
+        if len(wanted) > MAX_COMPARE:
+            raise HTTPException(400, f"한 번에 {MAX_COMPARE}개까지 비교할 수 있습니다.")
+        for code in wanted:
+            if not store.is_cached(code) or not store.has_value(code):
+                limit_fetches(user)
+        return await store.compare(wanted)
+
     @app.get("/api/global")
     def world(_: Member) -> dict[str, Any]:
         return {"groups": store.global_groups}
@@ -234,6 +248,18 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
         detail = await store.stock_detail(code)
         saved = db.one("SELECT 1 AS x FROM watchlist WHERE user_id=? AND code=?", (user.id, code))
         return {**detail, "watched": saved is not None}
+
+    @app.get("/api/stock/{code}/value")
+    async def stock_value(code: str, user: Member) -> dict[str, Any]:
+        if not store.has_value(known(code)):
+            limit_fetches(user)
+        return await store.stock_value(code)
+
+    @app.get("/api/stock/{code}/dca")
+    async def stock_dca(code: str, user: Member, years: Annotated[int, Query(ge=1, le=10)] = 3) -> dict[str, Any]:
+        if not store.has_monthly(known(code)):
+            limit_fetches(user)
+        return await store.dca_view(code, years)
 
     # ── 관심종목: 항상 로그인한 본인 것만 다룬다 ──
     @app.get("/api/watchlist")

@@ -76,7 +76,7 @@ def db(settings):
 
 @pytest.fixture
 def stocks():
-    return {c: Stock(c, n, m, "전기·전자", cap, flags) for c, n, m, cap, flags in (
+    return {c: Stock(c, n, m, "전기·전자", cap, flags, 1e8) for c, n, m, cap, flags in (
         ("000010", "가나전자", "KOSPI", 3e12, ()), ("000020", "다라전자", "KOSDAQ", 2e12, ()),
         ("000030", "마바화학", "KOSPI", 1e12, ()), ("000040", "정지종목", "KOSPI", 5e11, ("거래정지",)),
     )}

@@ -8,6 +8,7 @@ from terminal import auth as auth_module
 from terminal.app import COOKIE, create_app
 from terminal.auth import AuthError, AuthService, hash_password, verify_password
 from terminal.config import load_settings
+from terminal.providers import ProviderError
 from terminal.store import Store
 
 HEADERS = {"X-Taraga": "1", "Origin": "http://testserver"}
@@ -190,3 +191,57 @@ def test_opening_many_new_stocks_is_limited(admin, monkeypatch):
     assert admin.get("/api/stock/000010").status_code == 200
     assert admin.get("/api/stock/000020").status_code == 429
     assert admin.get("/api/stock/000010").status_code == 200
+
+
+FUND = {"as_of": "20260930", "income": 1e11, "revenue": 1e12, "equity": 1e12, "total_equity": 1e12, "liabilities": 4e11,
+        "current_assets": 3e11, "current_liabilities": 2e11, "years": []}
+
+
+@pytest.fixture
+def statements(monkeypatch):
+    calls = []
+
+    async def fetch(stock):
+        calls.append(stock.code)
+        if stock.code == "000030":
+            raise ProviderError("야후 오류")
+        return FUND
+
+    async def monthly(stock):
+        calls.append("monthly")
+        return [f"2026{m:02d}" for m in range(1, 13)], {stock.name: [100.0] * 12, "코스피": [100.0] * 11 + [200.0]}
+
+    monkeypatch.setattr("terminal.store.fetch_fundamentals", fetch)
+    monkeypatch.setattr("terminal.store.fetch_monthly", monthly)
+    return calls
+
+
+def test_valuation_is_fetched_once_and_survives_failures(admin, statements):
+    first = admin.get("/api/stock/000010/value").json()
+    assert first["value"]["debt"] == 0.4 and first["error"] is None
+    admin.get("/api/stock/000010/value")
+    assert statements == ["000010"]
+    failed = admin.get("/api/stock/000030/value").json()
+    assert failed["value"] is None and failed["error"] == "야후 오류"
+    assert admin.get("/api/stock/000030/value").json()["error"] == "야후 오류"
+    assert statements.count("000030") == 1  # 실패도 잠시 기억해 자동 갱신이 반복 호출하지 않는다
+    table = admin.get("/api/value").json()
+    assert [r["code"] for r in table["rows"]] == []  # 시세를 아직 받지 않아 PER을 알 수 없다
+    assert table["waiting"] == 2
+
+
+def test_compare_lines_up_days_and_limits_the_count(admin, statements):
+    body = admin.get("/api/compare?codes=000010,000020,000010").json()
+    assert [r["code"] for r in body["rows"]] == ["000010", "000020"]
+    assert all(len(r["closes"]) == len(body["days"]) > 0 for r in body["rows"])
+    assert body["rows"][0]["value"]["per"] > 0
+    assert [r["code"] for r in admin.get("/api/compare?codes=000010,999999").json()["rows"]] == ["000010"]
+    assert admin.get("/api/compare?codes=").json() == {"days": [], "rows": []}
+
+
+def test_monthly_simulation_is_cached_for_the_day(admin, statements):
+    result = admin.get("/api/stock/000010/dca?years=1").json()["result"]
+    assert result["lines"]["가나전자"][-1] == pytest.approx(1) and result["lines"]["코스피"][-1] > 1.5
+    admin.get("/api/stock/000010/dca?years=3")
+    assert statements == ["monthly"]
+    assert admin.get("/api/stock/000010/dca?years=99").status_code == 422

@@ -20,6 +20,7 @@ KOSPI_WIDTHS = (2, 1, 4, 4, 4, *([1] * 26), 9, 5, 5, 1, 1, 1, 2, 1, 1, 1, 2, 2, 
                 1, 1, 1, 1, 9, 9, 9, 5, 9, 8, 9, 3, 1, 1, 1)
 KOSDAQ_WIDTHS = (2, 1, 4, 4, 4, *([1] * 21), 9, 5, 5, 1, 1, 1, 2, 1, 1, 1, 2, 2, 2, 3, 1, 3, 12, 12, 8, 15, 21, 2, 7, 1,
                  1, 1, 1, 9, 9, 9, 5, 9, 8, 9, 3, 1, 1, 1)
+SHARES_WIDTH = 15  # 상장주식수(천 주). 폭이 15인 필드는 하나뿐이다
 CAP_FROM_END = 5  # 시가총액(억)은 뒤에서 다섯 번째 필드
 WARNING_LABELS = {"01": "투자주의", "02": "투자경고", "03": "투자위험"}
 
@@ -32,6 +33,7 @@ class Stock:
     sector: str
     cap: float  # 원
     flags: tuple[str, ...] = ()
+    shares: float = 0.0  # 이 종목코드의 상장주식수
 
     @property
     def yahoo(self) -> str:
@@ -59,7 +61,7 @@ def parse_master(raw: bytes, market: str, sectors: dict[str, str]) -> list[Stock
         fields = _split(line[HEAD_BYTES:], widths)
         if fields[0] != "ST" or len(code) != 6:  # 보통주·우선주만. ETF, ETN, 스팩 등은 제외
             continue
-        cap = fields[-CAP_FROM_END]
+        cap, shares = fields[-CAP_FROM_END], fields[widths.index(SHARES_WIDTH)]
         sector = next((sectors[c] for c in (fields[3], fields[2]) if c != "0000" and c in sectors), "기타")
         halted, liquidation, managed, warning = fields[base + 3:base + 7]
         flags = tuple(
@@ -69,7 +71,8 @@ def parse_master(raw: bytes, market: str, sectors: dict[str, str]) -> list[Stock
             ) if on
         )
         name = line[21:HEAD_BYTES].decode("cp949", "replace").strip()
-        stocks.append(Stock(code, name, market, sector, float(cap) * 1e8 if cap.isdigit() else 0.0, flags))
+        stocks.append(Stock(code, name, market, sector, float(cap) * 1e8 if cap.isdigit() else 0.0, flags,
+                            float(shares) * 1e3 if shares.isdigit() else 0.0))
     return stocks
 
 

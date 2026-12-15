@@ -8,12 +8,13 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import analytics, backtest
+from . import analytics, backtest, dca, indicators, value
 from .config import Settings
 from .db import Database
 from .master import Stock, load_stocks
 from .providers import MARKETS, Provider, ProviderError, Row
 from .providers.demo import DemoProvider
+from .providers.fundamentals import fetch_fundamentals, fetch_monthly
 from .providers.kis import KisProvider, previous_day
 from .providers.yahoo import YahooProvider, fetch_global
 
@@ -39,6 +40,14 @@ BACKTEST_CANDIDATES = {"KOSPI": 200, "KOSDAQ": 100}
 FLOW_LOOKBACK_DAYS = 420
 MAX_DEEP_PAGES = 16
 DEEP_WORKERS = 2
+VALUE_INTERVAL = 6 * 3600
+VALUE_MAX_AGE = 7 * 86400
+VALUE_RETRY_AGE = 86400  # 자료가 없던 종목을 다시 물어보는 간격
+VALUE_FAIL_WAIT = 300  # 화면에서 부른 조회가 실패하면 이 시간 동안 다시 부르지 않는다
+VALUE_WORKERS = 2
+VALUE_GIVE_UP = 8  # 연속 실패가 이만큼이면 이번 회차를 멈춘다
+MAX_COMPARE = 5
+MAX_MONTHLY = 100
 
 
 def make_provider(settings: Settings) -> Provider:
@@ -74,6 +83,10 @@ class Store:
         self.validation: Row | None = None
         self.global_groups: list[Row] = []
         self.backtest: Row | None = None
+        self.fundamentals: dict[str, Row] = {}
+        self._value_errors: dict[str, tuple[float, str]] = {}
+        self._group_shares: dict[str, float] = {}
+        self._monthly: dict[str, tuple[str, tuple[list[str], dict[str, list[float | None]]]]] = {}
         self.status: dict[str, Row] = {}
         self._trading: dict[str, bool] = {}
         self._synced: dict[str, datetime] = {}
@@ -90,6 +103,7 @@ class Store:
             ("daily", self.refresh_daily, lambda: DAILY_INTERVAL),
             ("global", self.refresh_global, lambda: GLOBAL_INTERVAL),
             ("backtest", self.refresh_backtest, lambda: BACKTEST_INTERVAL),
+            ("value", self.refresh_value, lambda: VALUE_INTERVAL),
         ]
         if self.provider.name == "kis":
             jobs.append(("scan", self.refresh_scan, lambda: self._pace(SCAN_INTERVAL)))
@@ -159,6 +173,7 @@ class Store:
     # ── 갱신 작업 ──
     async def refresh_master(self) -> None:
         self.stocks = await load_stocks(self.settings.data_dir / "master")
+        self._group_shares = {}
 
     def universe(self) -> list[Stock]:
         """시가총액 상위 보통주. 거래정지 종목과 우선주는 뺀다."""
@@ -360,6 +375,121 @@ class Store:
             return {"result": None}
         codes = {c for row in self.backtest["rows"] for c in row["now"]}
         return {"result": self.backtest, "names": {c: self.stocks[c].name for c in codes if c in self.stocks}}
+
+    # ── 재무제표와 저평가 점수 ──
+    def _needs_fundamentals(self, code: str) -> bool:
+        saved = self.fundamentals.get(code)
+        return saved is None or time.time() - saved["at"] > (VALUE_MAX_AGE if saved["data"] else VALUE_RETRY_AGE)
+
+    async def _fetch_value(self, stock: Stock) -> None:
+        data = self.provider.fundamentals(stock) if isinstance(self.provider, DemoProvider) else await fetch_fundamentals(stock)
+        entry = {"at": time.time(), "data": data}
+        self.db.put_json(f"fund:{stock.code}", entry)
+        self.fundamentals = {**self.fundamentals, stock.code: entry}
+
+    async def refresh_value(self) -> None:
+        self.fundamentals = {**self.db.json_prefix("fund:"), **self.fundamentals}
+        wanted = [s for s in self.universe() if self._needs_fundamentals(s.code)]
+        gate, errors, streak = asyncio.Semaphore(VALUE_WORKERS), [], 0
+
+        async def fill(stock: Stock) -> None:
+            nonlocal streak
+            async with gate:
+                if streak >= VALUE_GIVE_UP:
+                    return
+                try:
+                    await self._fetch_value(stock)
+                    streak = 0
+                except ProviderError as exc:
+                    errors.append(str(exc))
+                    streak += 1
+
+        await asyncio.gather(*(fill(s) for s in wanted))
+        if streak >= VALUE_GIVE_UP or len(errors) > max(5, len(wanted) * 0.2):
+            raise ProviderError(f"재무제표를 {len(errors)}개 종목에서 받지 못했습니다: {errors[0]}")
+
+    def _all_shares(self, code: str) -> float:
+        """보통주와 우선주를 합친 상장주식수. 같은 회사는 종목코드 앞 다섯 자리가 같다."""
+        if not self._group_shares:
+            totals: dict[str, float] = {}
+            for s in self.stocks.values():
+                totals[s.code[:5]] = totals.get(s.code[:5], 0) + s.shares
+            self._group_shares = totals
+        return self._group_shares.get(code[:5], 0)
+
+    def _metrics(self, code: str) -> Row | None:
+        saved = self.fundamentals.get(code)
+        if not saved or not saved["data"] or code not in self.stocks:
+            return None
+        return value.metrics(saved["data"], self.quotes.get(code, {}).get("price"), self._all_shares(code))
+
+    def _valuations(self) -> tuple[dict[str, Row], dict[str, Row]]:
+        found = {s.code: m for s in self.universe() if (m := self._metrics(s.code))}
+        return found, value.peer_medians((self.stocks[c].sector, m) for c, m in found.items())
+
+    def _evaluate(self, code: str, m: Row, peers: dict[str, Row]) -> Row:
+        return value.evaluate(m, peers.get(self.stocks[code].sector, peers[""]), self.quotes.get(code, {}).get("price"))
+
+    def value_table(self, market: str) -> Row:
+        found, peers = self._valuations()
+        rows = [{**self.brief(c), **e} for c, m in found.items()
+                if market in ("ALL", self.stocks[c].market) and (e := self._evaluate(c, m, peers))["score"]]
+        tracked = [s for s in self.universe() if market in ("ALL", s.market)]
+        return {"rows": sorted(rows, key=lambda r: -r["score"]["total"]), "tracked": len(tracked), "labels": value.LABELS,
+                "waiting": sum(s.code not in self.fundamentals for s in tracked)}
+
+    def _recent_error(self, code: str) -> str | None:
+        at, text = self._value_errors.get(code, (0.0, ""))
+        return text if time.time() - at < VALUE_FAIL_WAIT else None
+
+    def has_value(self, code: str) -> bool:
+        """외부 조회 없이 답할 수 있는지."""
+        return not self._needs_fundamentals(code) or self._recent_error(code) is not None
+
+    async def stock_value(self, code: str) -> Row:
+        """재무 평가와 거래량 신호. 재무제표를 못 받아도 거래량 신호는 보여준다."""
+        stock = self.stocks[code]
+        async with self._locks.setdefault(f"value:{code}", asyncio.Lock()):
+            error = self._recent_error(code) if self._needs_fundamentals(code) else None
+            if self._needs_fundamentals(code) and error is None:
+                try:
+                    await self._fetch_value(stock)
+                except ProviderError as exc:
+                    error = str(exc)
+                    self._value_errors = {**self._value_errors, code: (time.time(), error)}
+        _, peers = self._valuations()
+        m, rows = self._metrics(code), self.history.get(code, [])
+        saved = self.fundamentals.get(code)
+        return {"value": self._evaluate(code, m, peers) if m else None, "labels": value.LABELS, "weights": value.WEIGHTS,
+                "years": saved["data"]["years"] if saved and saved["data"] else [], "signal": indicators.volume_signal(rows),
+                "flows5": self.summaries.get(code, {}).get("periods", {}).get("5"), "error": error}
+
+    async def dca_view(self, code: str, years: int) -> Row:
+        stock, today = self.stocks[code], self.clock().strftime("%Y%m%d")
+        async with self._locks.setdefault(f"dca:{code}", asyncio.Lock()):
+            cached = self._monthly.get(code)
+            if not cached or cached[0] != today:
+                data = self.provider.monthly(stock) if isinstance(self.provider, DemoProvider) else await fetch_monthly(stock)
+                kept = list(self._monthly.items())[-(MAX_MONTHLY - 1):]
+                self._monthly = {**dict(kept), code: (today, data)}
+        months, series = self._monthly[code][1]
+        return {"result": dca.compare(months, series, years), "name": stock.name}
+
+    def has_monthly(self, code: str) -> bool:
+        return self._monthly.get(code, ("",))[0] == self.clock().strftime("%Y%m%d")
+
+    async def compare(self, codes: list[str]) -> Row:
+        await asyncio.gather(*(self.ensure_stock(self.stocks[c]) for c in codes))
+        await asyncio.gather(*(self.stock_value(c) for c in codes))
+        _, peers = self._valuations()
+        rows = []
+        for code in codes:
+            m, periods = self._metrics(code), self.summaries.get(code, {}).get("periods", {})
+            rows.append({**self.brief(code), "value": self._evaluate(code, m, peers) if m else None, "periods": periods,
+                         "ret20": analytics.period_return(self.history.get(code, []), 20),
+                         "flow_score": self.scores.get(code, {}).get("score"), "closes": {r["d"]: r["c"] for r in self.history.get(code, [])}})
+        days = sorted(set.intersection(*(set(r["closes"]) for r in rows))) if rows else []
+        return {"days": days, "rows": [{**r, "closes": [r["closes"][d] for d in days]} for r in rows]}
 
     def _load_history(self, codes: list[str]) -> None:
         self.history = {**self.history, **{c: rows for c in codes if (rows := self._stock_rows(c))}}

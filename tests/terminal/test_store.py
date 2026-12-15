@@ -184,3 +184,33 @@ def test_backtest_uses_only_settled_weekdays(settings, db, now, flows, day):
     provider = FakeProvider()
     provider.has_flows = flows
     assert Store(settings, db, provider, lambda: at(*now))._backtest_day() == day
+
+
+async def test_value_refresh_stops_when_the_source_keeps_failing(store, monkeypatch):
+    calls = []
+
+    async def broken(stock):
+        calls.append(stock.code)
+        raise ProviderError("한도 초과")
+
+    monkeypatch.setattr("terminal.store.fetch_fundamentals", broken)
+    monkeypatch.setattr("terminal.store.VALUE_GIVE_UP", 2)
+    assert await store.attempt("value", store.refresh_value) is False
+    assert len(calls) == 2 and store.status["value"]["error"].endswith("한도 초과")
+
+
+async def test_value_refresh_is_kept_for_a_week(store, monkeypatch):
+    calls = []
+
+    async def fetch(stock):
+        calls.append(stock.code)
+        return None if stock.code == "000020" else {"income": 1.0}
+
+    monkeypatch.setattr("terminal.store.fetch_fundamentals", fetch)
+    await store.refresh_value()
+    store.fundamentals = {}
+    await store.refresh_value()
+    assert sorted(calls) == sorted(s.code for s in store.universe())
+    store.fundamentals = {c: {**e, "at": e["at"] - 2 * 86400} for c, e in store.fundamentals.items()}
+    await store.refresh_value()
+    assert calls.count("000020") == 2 and calls.count("000010") == 1
