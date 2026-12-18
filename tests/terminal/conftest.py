@@ -85,3 +85,10 @@ def stocks():
 @pytest.fixture
 def clock():
     return lambda: datetime(2026, 12, 15, 11, 0, tzinfo=KST)
+
+
+@pytest.fixture(autouse=True)
+def no_ai_keys(monkeypatch):
+    """테스트가 실제 AI 키를 읽어 외부로 요청하지 않게 한다."""
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "TARAGA_AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)

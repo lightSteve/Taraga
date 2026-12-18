@@ -245,3 +245,58 @@ def test_monthly_simulation_is_cached_for_the_day(admin, statements):
     admin.get("/api/stock/000010/dca?years=3")
     assert statements == ["monthly"]
     assert admin.get("/api/stock/000010/dca?years=99").status_code == 422
+
+
+@pytest.fixture
+def diagnosed(settings, db, stocks, clock, monkeypatch):
+    import json
+
+    from terminal import ai
+    from terminal.statements import flags, with_ratios
+
+    store = Store(settings, db, FakeProvider(), clock)
+    store.stocks = stocks
+    AuthService(db).create_admin("boss", PASSWORD)
+    calls = {"stmt": 0, "ai": 0}
+    row = {k: 10.0 for k in ("revenue", "operating", "income", "interest", "ocf", "capex", "fcf", "dividends", "assets", "liabilities", "equity",
+                             "current_assets", "current_liabilities", "cash", "debt", "inventory", "receivables")}
+    periods = [with_ratios({**row, "label": "2025년", "end": "20251231", "kind": "year"})]
+
+    async def fetch(stock):
+        calls["stmt"] += 1
+        return {"periods": periods, "flags": flags(periods)}
+
+    async def think(provider, prompt, client=None):
+        calls["ai"] += 1
+        assert "가나전자" in prompt
+        return ai.parse_answer(json.dumps({"grade": "보통", "headline": "무난합니다."}, ensure_ascii=False))
+
+    monkeypatch.setattr("terminal.diagnosis.fetch_statements", fetch)
+    monkeypatch.setattr("terminal.diagnosis.ai.analyze", think)
+    c = TestClient(create_app(settings, store, background=False), headers=HEADERS)
+    assert c.post("/api/login", json={"username": "boss", "password": PASSWORD}).status_code == 200
+    return c, store, calls
+
+
+def test_ai_needs_a_key_and_says_how_to_add_it(diagnosed):
+    c, _, calls = diagnosed
+    view = c.get("/api/stock/000010/statements").json()
+    assert view["result"]["periods"][0]["label"] == "2025년" and view["ai"] is None and view["ai_label"] is None
+    failed = c.post("/api/stock/000010/ai")
+    assert failed.status_code == 503 and "ANTHROPIC_API_KEY" in failed.json()["error"] and calls["ai"] == 0
+
+
+def test_ai_analysis_is_saved_until_new_statements(diagnosed, monkeypatch):
+    from terminal import ai
+
+    c, store, calls = diagnosed
+    store.diagnosis.ai = ai.Provider("anthropic", "Claude", "https://x.test", "m", "k")
+    first = c.post("/api/stock/000010/ai").json()["ai"]
+    assert first["result"]["headline"] == "무난합니다." and first["model"] == "Claude m"
+    c.post("/api/stock/000010/ai")
+    assert c.get("/api/stock/000010/statements").json()["ai"]["result"]["grade"] == "보통"
+    assert calls == {"stmt": 1, "ai": 1}
+    monkeypatch.setattr("terminal.app.AI_PER_DAY", 1)
+    limited = c.post("/api/stock/000020/ai")
+    assert limited.status_code == 429 and calls["ai"] == 1
+    assert c.post("/api/stock/000010/ai").status_code == 200  # 저장된 분석은 한도와 상관없이 볼 수 있다

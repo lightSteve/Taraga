@@ -28,6 +28,7 @@ COOKIE = "taraga_session"
 MAX_BODY = 4096
 MAX_WATCHLIST = 100
 FETCHES_PER_MINUTE = 20
+AI_PER_DAY = 30  # 한 사람이 하루에 새로 맡길 수 있는 AI 분석 수. 저장된 결과를 다시 보는 것은 세지 않는다
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -86,6 +87,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
     store = store or Store(settings, db)
     auth = AuthService(db)
     fetches: dict[int, list[float]] = {}
+    ai_calls: dict[int, list[float]] = {}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -258,6 +260,25 @@ def create_app(settings: Settings | None = None, store: Store | None = None, bac
         if not store.has_value(known(code)):
             limit_fetches(user)
         return await store.stock_value(code)
+
+    @app.get("/api/stock/{code}/statements")
+    async def stock_statements(code: str, user: Member) -> dict[str, Any]:
+        if not store.diagnosis.is_cached(known(code)):
+            limit_fetches(user)
+        return await store.diagnosis.view(code)
+
+    @app.post("/api/stock/{code}/ai")
+    async def stock_ai(code: str, user: Member) -> dict[str, Any]:
+        if not store.diagnosis.has_ai(known(code)):
+            now = time.time()
+            recent = [t for t in ai_calls.get(user.id, []) if now - t < 86400]
+            if len(recent) >= AI_PER_DAY:
+                raise HTTPException(429, f"AI 분석은 하루 {AI_PER_DAY}번까지입니다. 내일 다시 시도해주세요.")
+            ai_calls[user.id] = [*recent, now]
+        try:
+            return {"ai": await store.diagnosis.analyze(code)}
+        except ProviderError as exc:  # 직접 만든 안내 문구라 그대로 보여준다
+            raise HTTPException(503, str(exc)) from exc
 
     @app.get("/api/stock/{code}/dca")
     async def stock_dca(code: str, user: Member, years: Annotated[int, Query(ge=1, le=10)] = 3) -> dict[str, Any]:

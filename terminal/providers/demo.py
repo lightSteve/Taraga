@@ -91,6 +91,23 @@ class DemoProvider:
         table = {"o": opened, "h": np.maximum(opened, close) * 1.006, "l": np.minimum(opened, close) * 0.994, "c": close, "v": value / close}
         return {k: pd.DataFrame(v, index=days, columns=codes) for k, v in table.items()}
 
+    def statements(self, stock: Stock) -> Row:
+        from ..statements import flags, with_ratios
+
+        rng = random.Random(stock.code + "stmt")
+        base, periods = max(stock.cap, 1e11) * rng.uniform(0.3, 1.5), []
+        for n, (label, end) in enumerate((("2023년", "20231231"), ("2024년", "20241231"), ("2025년", "20251231"), ("최근 4분기", "20260930"))):
+            revenue = base * (1 + rng.uniform(-0.15, 0.25)) ** n
+            operating = revenue * rng.uniform(-0.05, 0.18)
+            equity = base * rng.uniform(0.6, 1.2)
+            ocf = operating * rng.uniform(0.4, 1.6)
+            periods.append(with_ratios({"label": label, "end": end, "kind": "ttm" if n == 3 else "year", "revenue": revenue, "operating": operating,
+                                        "income": operating * 0.75, "interest": revenue * 0.005, "ocf": ocf, "capex": -revenue * 0.06, "fcf": None,
+                                        "dividends": -operating * 0.1, "assets": equity * 1.8, "liabilities": equity * rng.uniform(0.3, 2.2), "equity": equity,
+                                        "current_assets": equity * 0.7, "current_liabilities": equity * rng.uniform(0.3, 0.9), "cash": equity * 0.2,
+                                        "debt": equity * rng.uniform(0.05, 0.6), "inventory": revenue * 0.1, "receivables": revenue * 0.12}))
+        return {"periods": periods, "flags": flags(periods)}
+
     def fundamentals(self, stock: Stock) -> Row:
         rng = random.Random(stock.code + "fund")
         revenue = max(stock.cap, 1e11) * rng.uniform(0.3, 2.5)

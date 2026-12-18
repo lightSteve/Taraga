@@ -11,9 +11,10 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from . import analytics, backtest, dca, indicators, leaders, value
+from . import ai, analytics, backtest, dca, indicators, leaders, value
 from .config import Settings
 from .db import Database
+from .diagnosis import Diagnosis
 from .master import Stock, load_stocks, load_themes
 from .providers import MARKETS, Provider, ProviderError, Row
 from .providers.demo import DemoProvider
@@ -94,6 +95,7 @@ class Store:
         self.backtest: Row | None = None
         self.fundamentals: dict[str, Row] = {}
         self._value_errors: dict[str, tuple[float, str]] = {}
+        self.diagnosis = Diagnosis(self, None if settings.demo else ai.provider_from_env())
         self._group_shares: dict[str, float] = {}
         self._monthly: dict[str, tuple[str, tuple[list[str], dict[str, list[float | None]]]]] = {}
         self._value_missing = True

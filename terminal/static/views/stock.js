@@ -1,6 +1,7 @@
 import { api, h, won, price, pct, ratio, tone, panel, table, colored, segment, empty, day, streakText, INVESTORS } from '../core.js';
 import { candles, flowLines, legend } from '../charts.js';
 import { valuePanels, signalPanel, dcaPanel } from './valuation.js';
+import { diagnosisPanel } from './diagnosis.js';
 import { add } from './compare.js';
 
 const RANGES = { 20: '1개월', 60: '3개월', 120: '6개월' };
@@ -32,6 +33,7 @@ export async function render(signal, redraw, meta, code) {
           ['날짜', (r) => day(r.d)], ['종가', (r) => price(r.c)], ['등락', (r) => { const n = d.history.indexOf(r); const p = d.history[n - 1]; const v = p ? (r.c / p.c - 1) * 100 : null; return colored(v, pct(v)); }],
           ...Object.entries(INVESTORS).map(([k, name]) => [name, (r) => colored(r[k], won(r[k]))]), ['연기금', (r) => won(r.pension), 'wide'], ['거래대금', (r) => won(r.val, false), 'wide'],
         ], flowRows.slice(-20).reverse())),
+        diagnosisPanel(code),
         valuePanels(v, d),
         dcaPanel(code, d.name)),
       h('div', { class: 'stack' },
