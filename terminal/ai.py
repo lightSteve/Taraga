@@ -1,6 +1,7 @@
 """최근 3년 재무제표를 AI에게 읽혀 회사의 현재 상태를 설명받는다. 숫자는 우리가 계산해 넘기고, AI는 해석만 한다.
 
-키는 .env에서 읽고 화면이나 기록에 남기지 않는다. ANTHROPIC_API_KEY, OPENAI_API_KEY 순서로 먼저 있는 것을 쓴다.
+키는 .env에서 읽고 화면이나 기록에 남기지 않는다. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY 순서로 먼저 있는 것을 쓰고,
+키가 하나도 없으면 이 컴퓨터에서 돌아가는 Ollama(무료)를 찾아 쓴다.
 Quant에서 쓰던 GitHub Models는 2026년 12월 확인 결과 주소가 응답하지 않아 넣지 않았다.
 """
 
@@ -19,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 Row = dict[str, Any]
 TIMEOUT = 90
+LOCAL_TIMEOUT = 300  # 내 컴퓨터에서 돌리는 모델은 느리다
+OLLAMA = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+LOCAL_CONTEXT = 8192  # 기본값으로는 재무제표 표가 잘린다
 MAX_TOKENS = 8000  # 생각하는 데 쓰는 토큰도 여기에 포함된다
 MAX_ITEMS = 5
 MAX_TEXT = 400
@@ -41,6 +45,7 @@ class Provider:
 DEFAULTS = {
     "anthropic": ("ANTHROPIC_API_KEY", "Claude", "https://api.anthropic.com/v1/messages", "claude-sonnet-5-5"),
     "openai": ("OPENAI_API_KEY", "OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4.1"),
+    "gemini": ("GEMINI_API_KEY", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-3.5-flash-lite"),
 }
 
 
@@ -53,7 +58,19 @@ def provider_from_env() -> Provider | None:
     for name, (env, label, url, model) in DEFAULTS.items():
         if key := _secret(env):
             return Provider(name, label, url, os.getenv("TARAGA_AI_MODEL", "").strip() or model, key)
-    return None
+    return local_provider()
+
+
+def local_provider() -> Provider | None:
+    """Ollama가 켜져 있으면 설치된 모델 가운데 가장 큰 것을 쓴다. TARAGA_AI_MODEL로 고를 수 있다."""
+    try:
+        models = httpx.get(f"{OLLAMA}/api/tags", timeout=1).json().get("models", [])
+    except (httpx.HTTPError, ValueError):
+        return None
+    names = [m["name"] for m in sorted(models, key=lambda m: -m.get("size", 0)) if "embed" not in m["name"]]
+    wanted = os.getenv("TARAGA_AI_MODEL", "").strip()
+    model = wanted if wanted in names else (names[0] if names else None)
+    return model and Provider("ollama", f"내 컴퓨터의 {model}", f"{OLLAMA}/api/chat", model, "")
 
 
 SYSTEM = """너는 한국 상장사의 재무제표를 읽는 냉정한 분석가다. 사용자는 이 회사의 지금 상태를 있는 그대로 알고 싶어 한다.
@@ -122,6 +139,9 @@ def _request(provider: Provider, prompt: str) -> tuple[dict[str, str], Row]:
     if provider.name == "anthropic":
         return ({"x-api-key": provider.key, "anthropic-version": "2023-06-01"},
                 {"model": provider.model, "max_tokens": MAX_TOKENS, "system": SYSTEM, "messages": [{"role": "user", "content": prompt}]})
+    if provider.name == "ollama":
+        return ({}, {"model": provider.model, "stream": False, "format": "json", "options": {"num_ctx": LOCAL_CONTEXT, "temperature": 0.2},
+                     "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]})
     return ({"Authorization": f"Bearer {provider.key}"},
             {"model": provider.model, "max_tokens": MAX_TOKENS, "response_format": {"type": "json_object"},
              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]})
@@ -130,6 +150,8 @@ def _request(provider: Provider, prompt: str) -> tuple[dict[str, str], Row]:
 def _text(provider: Provider, body: Row) -> str:
     if provider.name == "anthropic":
         return "".join(part.get("text", "") for part in body.get("content", []) if part.get("type") == "text")
+    if provider.name == "ollama":
+        return body["message"]["content"] or ""
     return body["choices"][0]["message"]["content"] or ""
 
 
@@ -140,7 +162,7 @@ ERRORS = {401: "AI 키가 맞지 않습니다. .env의 키를 확인해주세요
 async def analyze(provider: Provider, prompt: str, client: httpx.AsyncClient | None = None) -> Row:
     headers, payload = _request(provider, prompt)
     own = client is None
-    client = client or httpx.AsyncClient(timeout=TIMEOUT)
+    client = client or httpx.AsyncClient(timeout=LOCAL_TIMEOUT if provider.name == "ollama" else TIMEOUT)
     try:
         response = await client.post(provider.url, headers=headers, json=payload)
     except httpx.HTTPError as exc:

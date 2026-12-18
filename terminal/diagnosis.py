@@ -89,7 +89,7 @@ class Diagnosis:
 
     async def analyze(self, code: str) -> Row:
         if self.ai is None:
-            raise ProviderError("AI 키가 없습니다. .env에 ANTHROPIC_API_KEY나 OPENAI_API_KEY를 넣고 다시 실행해주세요.")
+            raise ProviderError("AI 키가 없습니다. 무료로 쓰려면 Ollama를 켜 두고, 아니면 .env에 ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY 가운데 하나를 넣고 다시 실행해주세요.")
         async with self._locks.setdefault(code, asyncio.Lock()):
             if error := await self._load(code):
                 raise ProviderError(error)
@@ -100,6 +100,6 @@ class Diagnosis:
                 return saved
             prompt = ai.build_prompt(self._company(code), data["periods"], data["flags"])
             result = await ai.analyze(self.ai, prompt)
-            entry = {"end": data["periods"][-1]["end"], "at": time.time(), "model": f"{self.ai.label} {self.ai.model}", "result": result}
+            entry = {"end": data["periods"][-1]["end"], "at": time.time(), "model": self.ai.label if self.ai.name == "ollama" else f"{self.ai.label} {self.ai.model}", "result": result}
             self.store.db.put_json(f"ai:{code}", entry)
             return entry

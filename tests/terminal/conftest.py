@@ -90,5 +90,6 @@ def clock():
 @pytest.fixture(autouse=True)
 def no_ai_keys(monkeypatch):
     """테스트가 실제 AI 키를 읽어 외부로 요청하지 않게 한다."""
-    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "TARAGA_AI_MODEL"):
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN", "TARAGA_AI_MODEL"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("terminal.ai.OLLAMA", "http://127.0.0.1:9")  # 이 컴퓨터의 Ollama도 부르지 않는다

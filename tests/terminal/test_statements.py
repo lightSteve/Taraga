@@ -112,3 +112,30 @@ def test_prompt_carries_the_numbers_in_won():
     periods = parse(statements([130.0e8, 120.0e8, 110.0e8, 100.0e8], [13.0e8, 12.0e8, 11.0e8, 10.0e8], [1e8] * 4))["periods"]
     prompt = ai.build_prompt({"이름": "가나전자"}, periods, flags(periods))
     assert "가나전자" in prompt and "110억원" in prompt and "[좋음] 매출이 3년 연속" in prompt
+
+
+async def test_local_model_is_called_through_ollama(monkeypatch):
+    seen = {}
+
+    def reply(request):
+        seen.update(url=str(request.url), body=json.loads(request.content), headers=request.headers)
+        return httpx.Response(200, json={"message": {"content": json.dumps(ANSWER, ensure_ascii=False)}})
+
+    provider = ai.Provider("ollama", "내 컴퓨터의 qwen", "http://127.0.0.1:11434/api/chat", "qwen", "")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        assert (await ai.analyze(provider, "자료", client))["grade"] == "주의"
+    assert seen["body"]["format"] == "json" and seen["body"]["options"]["num_ctx"] >= 8192 and "authorization" not in seen["headers"]
+
+
+def test_local_provider_picks_the_biggest_model(monkeypatch):
+    tags = {"models": [{"name": "nomic-embed-text", "size": 9e9}, {"name": "qwen2.5:7b", "size": 4.7e9}, {"name": "qwen2.5:14b", "size": 9e9}]}
+    monkeypatch.setattr("terminal.ai.httpx.get", lambda url, timeout: httpx.Response(200, json=tags))
+    assert ai.local_provider().model == "qwen2.5:14b"
+    monkeypatch.setenv("TARAGA_AI_MODEL", "qwen2.5:7b")
+    assert ai.local_provider().model == "qwen2.5:7b"
+
+    def down(url, timeout):
+        raise httpx.ConnectError("꺼짐")
+
+    monkeypatch.setattr("terminal.ai.httpx.get", down)
+    assert ai.local_provider() is None

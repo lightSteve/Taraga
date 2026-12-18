@@ -31,7 +31,7 @@ function aiBlock(code, data) {
   const box = h('div', { class: 'ai-box' });
   if (data.ai) return box.replaceChildren(aiView(data.ai)), box;
   if (!data.ai_label) {
-    return box.replaceChildren(h('p', { class: 'note' }, 'AI 분석을 쓰려면 Taraga 폴더의 .env 파일에 ANTHROPIC_API_KEY(Claude)나 OPENAI_API_KEY를 넣고 Taraga를 다시 실행해주세요. 키가 없어도 아래 표와 신호는 볼 수 있습니다.')), box;
+    return box.replaceChildren(h('p', { class: 'note' }, 'AI 분석을 무료로 쓰려면 Ollama 앱을 켜 두고 Taraga를 다시 실행하세요. 유료 키(ANTHROPIC_API_KEY, OPENAI_API_KEY)나 Gemini 무료 키(GEMINI_API_KEY)를 .env에 넣어도 됩니다. AI 없이도 아래 표와 신호는 볼 수 있습니다.')), box;
   }
   const run = async () => {
     box.replaceChildren(h('p', { class: 'muted' }, `${data.ai_label}가 재무제표를 읽는 중입니다. 30초쯤 걸립니다.`));
