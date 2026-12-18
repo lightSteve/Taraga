@@ -24,7 +24,7 @@ BENCHMARKS = {"코스피": "^KS11", "S&P 500 (원화)": "^GSPC"}
 
 
 def line(frame: pd.DataFrame, names: tuple[str, ...]) -> pd.Series:
-    found = next((frame.loc[n] for n in names if n in frame.index), pd.Series(dtype=float))
+    found = next((frame.loc[n] for n in names if n in frame.index), pd.Series(dtype=float, index=pd.DatetimeIndex([])))
     return found.dropna().sort_index(ascending=False)
 
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
@@ -43,6 +44,8 @@ FLOW_LOOKBACK_DAYS = 420
 MAX_DEEP_PAGES = 16
 DEEP_WORKERS = 2
 VALUE_INTERVAL = 6 * 3600
+VALUE_FILL_INTERVAL = 1800  # 아직 못 받은 종목이 있으면 이 간격으로 이어 받는다
+SPAC = re.compile(r"스팩\d+호$|\d+호스팩$")
 VALUE_MAX_AGE = 7 * 86400
 VALUE_RETRY_AGE = 86400  # 자료가 없던 종목을 다시 물어보는 간격
 VALUE_FAIL_WAIT = 300  # 화면에서 부른 조회가 실패하면 이 시간 동안 다시 부르지 않는다
@@ -93,6 +96,7 @@ class Store:
         self._value_errors: dict[str, tuple[float, str]] = {}
         self._group_shares: dict[str, float] = {}
         self._monthly: dict[str, tuple[str, tuple[list[str], dict[str, list[float | None]]]]] = {}
+        self._value_missing = True
         self.themes: dict[str, list[str]] = {}
         self.leaders: Row | None = None
         self._panel: leaders.Panel | None = None
@@ -113,7 +117,7 @@ class Store:
             ("daily", self.refresh_daily, lambda: DAILY_INTERVAL),
             ("global", self.refresh_global, lambda: GLOBAL_INTERVAL),
             ("backtest", self.refresh_backtest, lambda: BACKTEST_INTERVAL),
-            ("value", self.refresh_value, lambda: VALUE_INTERVAL),
+            ("value", self.refresh_value, lambda: VALUE_FILL_INTERVAL if self._value_missing else VALUE_INTERVAL),
             ("leaders", self.refresh_leaders, lambda: LEADERS_INTERVAL),
         ]
         if self.provider.name == "kis":
@@ -172,7 +176,7 @@ class Store:
         except ProviderError as exc:
             logger.warning("%s 갱신 실패: %s", name, exc)
             error = str(exc)
-        except Exception as exc:  # noqa: BLE001 - 한 작업의 오류가 다른 갱신을 멈추면 안 된다
+        except Exception as exc:
             logger.exception("%s 갱신 중 오류", name)
             error = f"처리 중 오류가 났습니다 ({type(exc).__name__})."
         else:
@@ -194,6 +198,12 @@ class Store:
                        if s.market == market and s.code.endswith("0") and "거래정지" not in s.flags]
             picked += members[:self.provider.universe[market]]
         return picked
+
+    def value_stocks(self) -> list[Stock]:
+        """재무 분석 대상인 코스피·코스닥 보통주 전체. 시가총액 상위와 관심종목부터 받는다. 스팩은 뺀다."""
+        rest = sorted((s for s in self.stocks.values() if s.code.endswith("0") and "거래정지" not in s.flags and not SPAC.search(s.name)),
+                      key=lambda s: -s.cap)
+        return list({s.code: s for s in self.universe() + self._watched() + rest}.values())
 
     def _watched(self) -> list[Stock]:
         saved = [r["code"] for r in self.db.rows("SELECT DISTINCT code FROM watchlist")]
@@ -462,12 +472,14 @@ class Store:
                 "partial": live["day"] == self.clock().strftime("%Y%m%d") and self.live(),
                 "techniques": leaders.TECHNIQUES, "exits": leaders.EXITS, "moods": leaders.MOOD_LABELS}
 
-    def _panel_brief(self, code: str, day: str) -> Row:
+    def _panel_brief(self, code: str, day: str | None = None) -> Row:
         """시세를 따로 받지 않는 종목은 일봉의 값으로 채운다."""
         brief, panel = self.brief(code), self._panel
-        if brief["price"] is not None or panel is None or panel.end != day:
+        if brief["price"] is not None or panel is None or day not in (None, panel.end) or code not in panel.c.columns:
             return brief
         closes = panel.c[code].dropna()
+        if len(closes) < 2:
+            return brief
         return {**brief, "price": float(closes.iloc[-1]), "pct": float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100,
                 "value": float(closes.iloc[-1] * panel.v[code].iloc[-1])}
 
@@ -484,7 +496,7 @@ class Store:
 
     async def refresh_value(self) -> None:
         self.fundamentals = {**self.db.json_prefix("fund:"), **self.fundamentals}
-        wanted = [s for s in self.universe() if self._needs_fundamentals(s.code)]
+        wanted = [s for s in self.value_stocks() if self._needs_fundamentals(s.code)]
         gate, errors, streak = asyncio.Semaphore(VALUE_WORKERS), [], 0
 
         async def fill(stock: Stock) -> None:
@@ -500,6 +512,7 @@ class Store:
                     streak += 1
 
         await asyncio.gather(*(fill(s) for s in wanted))
+        self._value_missing = any(s.code not in self.fundamentals for s in self.value_stocks())
         if streak >= VALUE_GIVE_UP or len(errors) > max(5, len(wanted) * 0.2):
             raise ProviderError(f"재무제표를 {len(errors)}개 종목에서 받지 못했습니다: {errors[0]}")
 
@@ -516,20 +529,28 @@ class Store:
         saved = self.fundamentals.get(code)
         if not saved or not saved["data"] or code not in self.stocks:
             return None
-        return value.metrics(saved["data"], self.quotes.get(code, {}).get("price"), self._all_shares(code))
+        return value.metrics(saved["data"], self._price(code), self._all_shares(code))
 
     def _valuations(self) -> tuple[dict[str, Row], dict[str, Row]]:
-        found = {s.code: m for s in self.universe() if (m := self._metrics(s.code))}
+        found = {s.code: m for s in self.value_stocks() if (m := self._metrics(s.code))}
         return found, value.peer_medians((self.stocks[c].sector, m) for c, m in found.items())
 
     def _evaluate(self, code: str, m: Row, peers: dict[str, Row]) -> Row:
-        return value.evaluate(m, peers.get(self.stocks[code].sector, peers[""]), self.quotes.get(code, {}).get("price"))
+        return value.evaluate(m, peers.get(self.stocks[code].sector, peers[""]), self._price(code))
+
+    def _price(self, code: str) -> float | None:
+        """시세를 받는 종목은 현재가, 나머지는 주도주 화면에 쓰는 전 종목 일봉의 마지막 종가."""
+        live = self.quotes.get(code, {}).get("price")
+        if live is not None or self._panel is None or code not in self._panel.c.columns:
+            return live
+        closes = self._panel.c[code].dropna()
+        return float(closes.iloc[-1]) if len(closes) else None
 
     def value_table(self, market: str) -> Row:
         found, peers = self._valuations()
-        rows = [{**self.brief(c), **e} for c, m in found.items()
+        rows = [{**self._panel_brief(c), **e} for c, m in found.items()
                 if market in ("ALL", self.stocks[c].market) and (e := self._evaluate(c, m, peers))["score"]]
-        tracked = [s for s in self.universe() if market in ("ALL", s.market)]
+        tracked = [s for s in self.value_stocks() if market in ("ALL", s.market)]
         return {"rows": sorted(rows, key=lambda r: -r["score"]["total"]), "tracked": len(tracked), "labels": value.LABELS,
                 "waiting": sum(s.code not in self.fundamentals for s in tracked)}
 

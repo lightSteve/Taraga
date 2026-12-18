@@ -6,7 +6,8 @@ import pandas as pd
 import pytest
 from conftest import FakeProvider
 
-from terminal.master import HEAD_BYTES, KOSPI_WIDTHS, parse_master, parse_sectors
+from terminal import leaders
+from terminal.master import HEAD_BYTES, KOSPI_WIDTHS, Stock, parse_master, parse_sectors
 from terminal.providers import ProviderError
 from terminal.store import KST, Store, last_settled_day
 
@@ -212,7 +213,7 @@ async def test_value_refresh_is_kept_for_a_week(store, monkeypatch):
     await store.refresh_value()
     store.fundamentals = {}
     await store.refresh_value()
-    assert sorted(calls) == sorted(s.code for s in store.universe())
+    assert sorted(calls) == sorted(s.code for s in store.value_stocks())
     store.fundamentals = {c: {**e, "at": e["at"] - 2 * 86400} for c, e in store.fundamentals.items()}
     await store.refresh_value()
     assert calls.count("000020") == 2 and calls.count("000010") == 1
@@ -245,3 +246,25 @@ async def test_leaders_are_saved_and_today_is_added_from_live_quotes(store, monk
     assert view["live"]["day"] == "20261215" and view["partial"]
     assert {r["code"] for r in view["live"]["picks"]["breakout"]} == set(store.stocks)
     json.dumps(view, allow_nan=False)
+
+
+async def test_value_covers_every_common_stock_and_prices_them_from_daily_bars(store, monkeypatch):
+    extra = {"000050": ("작은회사", 3e10), "000060": ("엔에이치스팩34호", 5e10), "000070": ("한국제17호스팩", 4e10), "000080": ("아인스팩씨엔에스", 2e10)}
+    store.stocks = {**store.stocks, **{c: Stock(c, n, "KOSDAQ", "전기·전자", cap, (), 1e8) for c, (n, cap) in extra.items()}}
+    store.provider.universe = {"KOSPI": 1, "KOSDAQ": 1}
+    assert [s.code for s in store.value_stocks()] == ["000010", "000020", "000030", "000050", "000080"]
+
+    async def fetch(stock):
+        return {"income": 1e9, "revenue": 1e10, "equity": 1e10, "total_equity": 1e10, "liabilities": 5e9,
+                "current_assets": 2e9, "current_liabilities": 1e9, "as_of": "20260930", "years": []}
+
+    monkeypatch.setattr("terminal.store.fetch_fundamentals", fetch)
+    await store.refresh_value()
+    assert not store._value_missing
+    days = ["20261211", "20261214"]
+    close = pd.DataFrame({"000050": [500.0, 550.0]}, index=days)
+    store._panel = leaders.Panel(close, close, close, close, close * 0 + 1000)
+    store.quotes = {k: v for k, v in store.quotes.items() if k != "000050"}
+    small = next(r for r in store.value_table("ALL")["rows"] if r["code"] == "000050")
+    assert small["price"] == 550.0 and small["pct"] == pytest.approx(10.0) and small["per"] == pytest.approx(550 / 10)
+    assert store.value_table("ALL")["tracked"] == 5

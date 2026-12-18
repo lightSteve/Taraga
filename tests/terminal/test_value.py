@@ -68,6 +68,13 @@ def test_statements_sum_four_consecutive_quarters():
     assert found["years"] == [{"y": "2025", "revenue": None, "operating": None, "income": 40.0}]
 
 
+def test_statements_without_a_revenue_line_still_give_earnings():
+    days = ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"]
+    income, balance, yearly = frames(days, [4.0, 3.0, 2.0, 1.0])
+    found = parse(income.drop(index="Operating Revenue"), balance, yearly)
+    assert (found["income"], found["revenue"]) == (10.0, None)
+
+
 def test_missing_quarter_is_not_summed():
     days = ["2026-09-30", "2026-06-30", "2025-12-31", "2025-09-30"]
     assert parse(*frames(days, [4.0, 3.0, 2.0, 1.0])) is None
